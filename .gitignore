@@ -1,0 +1,11 @@
+# Build outputs
+build/
+exe/
+
+# Object files and libraries
+*.o
+*.a
+*.elf
+*.bin
+*.hex
+*.map
