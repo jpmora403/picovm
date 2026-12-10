@@ -47,6 +47,27 @@ build/host/main.o: main.c | build/host
 build/host/%.o: src/%.c | build/host
 	$(HOST_CC) $(COMMON_CFLAGS) $(HOST_CFLAGS) -c $< -o $@
 
+# ---- Pico 2 firmware (CMake + Pico SDK) ----
+PICO_BUILD := build/pico
+FW         ?= picovm_fw# which firmware `make flash` loads, e.g. FW=sd_test
+PICO_UF2   := $(PICO_BUILD)/$(FW).uf2
+
+firmware: $(PICO_BUILD)/CMakeCache.txt
+	cmake --build $(PICO_BUILD) -j
+
+$(PICO_BUILD)/CMakeCache.txt: CMakeLists.txt
+	cmake -S . -B $(PICO_BUILD)
+
+# Give the Pico back to Windows if `make monitor` attached it to WSL
+flash: firmware
+	@busid=$$(usbipd.exe list 2>/dev/null | tr -d '\r' | grep -i ' 2e8a:' | grep Attached | cut -d' ' -f1); \
+	if [ -n "$$busid" ]; then echo "Detaching Pico ($$busid) from WSL"; usbipd.exe detach --busid $$busid; sleep 2; fi
+	powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$$(wslpath -w scripts/flash.ps1)" -Uf2 "$$(wslpath -w $(PICO_UF2))"
+
+# Serial console via picocom (BAUD=... to override; exit with Ctrl-A Ctrl-X)
+monitor:
+	@bash scripts/monitor.sh
+
 # ---- Directories ----
 build/arm build/host exe:
 	mkdir -p $@
@@ -54,4 +75,4 @@ build/arm build/host exe:
 clean:
 	rm -rf build/arm build/host exe/*
 
-.PHONY: all lib test clean
+.PHONY: all lib test clean firmware flash monitor
