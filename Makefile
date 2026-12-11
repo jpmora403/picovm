@@ -1,4 +1,4 @@
-PAGE_SIZE ?= 4096
+PAGE_SIZE ?= 1024
 
 SRCS := $(wildcard src/*.c)
 
@@ -9,9 +9,16 @@ COMMON_CFLAGS := -O2 -Wall -Wextra -Iinclude -DPAGE_SIZE=$(PAGE_SIZE)
 ARM_CROSS   ?= arm-none-eabi-
 ARM_CC      := $(ARM_CROSS)gcc
 ARM_AR      := $(ARM_CROSS)ar
+ARM_CPU     ?= cortex-m33# the arch/armv8m assembly needs ARMv8-M Mainline
+ARM_ARCH    := -mcpu=$(ARM_CPU) -mthumb
 ARM_CFLAGS  ?=
 ARM_LDFLAGS ?= --specs=nosys.specs
 ARM_OBJS    := $(patsubst src/%.c,build/arm/%.o,$(SRCS))
+
+# Arch-specific assembly (target only, not part of the host build)
+ARM_ASM_DIR  := src/arch/armv8m
+ARM_ASM_SRCS := $(wildcard $(ARM_ASM_DIR)/*.S)
+ARM_ASM_OBJS := $(patsubst $(ARM_ASM_DIR)/%.S,build/arm/arch/%.o,$(ARM_ASM_SRCS))
 
 # ---- Host (laptop) build ----
 HOST_CC      ?= gcc
@@ -25,11 +32,14 @@ all: lib
 # ---- ARM rules ----
 lib: build/arm/picovm.a
 
-build/arm/picovm.a: $(ARM_OBJS)
+build/arm/picovm.a: $(ARM_OBJS) $(ARM_ASM_OBJS)
 	$(ARM_AR) rcs $@ $^
 
 build/arm/%.o: src/%.c | build/arm
-	$(ARM_CC) $(COMMON_CFLAGS) $(ARM_CFLAGS) -c $< -o $@
+	$(ARM_CC) $(ARM_ARCH) $(COMMON_CFLAGS) $(ARM_CFLAGS) -c $< -o $@
+
+build/arm/arch/%.o: $(ARM_ASM_DIR)/%.S | build/arm/arch
+	$(ARM_CC) $(ARM_ARCH) $(COMMON_CFLAGS) $(ARM_CFLAGS) -c $< -o $@
 
 # ---- Host rules ----
 test: exe/main
@@ -69,7 +79,7 @@ monitor:
 	@bash scripts/monitor.sh
 
 # ---- Directories ----
-build/arm build/host exe:
+build/arm build/arm/arch build/host exe:
 	mkdir -p $@
 
 clean:

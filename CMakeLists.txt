@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.13)
 
-# Default to the original Pico (RP2040); override with -DPICO_BOARD=...
-set(PICO_BOARD pico CACHE STRING "Board type")
+# Default to the Pico 2 W / WH (RP2350); override with -DPICO_BOARD=...
+set(PICO_BOARD pico2_w CACHE STRING "Board type")
 
 include(pico_sdk_import.cmake)          # must come before project()
 project(picovm C CXX ASM)
@@ -32,6 +32,9 @@ function(picovm_firmware name)
 endfunction()
 
 add_executable(picovm_fw main.c)
+# Compiled into the executable, not the library: the SDK's weak isr_memmanage
+# would stop the linker pulling ours out of a static archive
+target_sources(picovm_fw PRIVATE src/arch/armv8m/fault_entry.S)
 target_link_libraries(picovm_fw picovm pico_stdlib)
 picovm_firmware(picovm_fw)
 

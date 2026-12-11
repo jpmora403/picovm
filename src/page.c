@@ -1,5 +1,10 @@
+#include "sd.h"
 
-int testPage(int x) {
+const int PAGES = (card.block_count * BLOCK_SIZE) / PAGE_SIZE;
 
-    return 2 * x;
+pte_t pageTable[(SD_BLOCK_SIZE * card.block_count) / PAGE_SIZE];
+
+
+void vm_fault_handler() {
+
 }
