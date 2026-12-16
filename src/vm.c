@@ -1,3 +1,6 @@
+#include <stdint.h>
+#include "vm.h"
+
 #define CFSR   (*(volatile uint32_t *)0xE000ED28)
 #define MMFAR  (*(volatile uint32_t *)0xE000ED34)
 #define MMFAR  (*(volatile uint32_t *)0xE000ED34)
@@ -72,15 +75,23 @@ void vm_fault_handler(uint32_t* hw, uint32_t* saved, uint32_t exc_return) {
         // 2. decode instruction
         uint16_t* pc = (uint16_t*)hw[6];
         uint16_t halfw1 = pc[0];
+        address_struct address_data = {.address_count = 0}; 
         if ((halfw1 >> 11) >= 0x1D) { // 32 bit instruction
-
+            
         } else { // 16 bit instruction
-
+            // Find group
+            if ((halfw1 & 0xF800) == 0x4800) ld_literal_pool(address_data); else
+            if ((halfw1 & 0xF000) == 0x5000) ld_st_single_registerOff(address_data); else
+            if ((halfw1 & 0xE000) == 0x6000) ld_st_single_wordOrByte(address_data); else
+            if ((halfw1 & 0xE000) == 0x8000) ld_st_halfW(address_data); else
+            if ((halfw1 & 0xF800) == 0xC000) st_multiple(address_data); else
+            if ((halfw1 & 0xF800) == 0xC800) ld_multiple(address_data);
+            else panic_handler();
         }
         // 3. compute effective address(es); assert matches MMFAR
-        uint32_t address = MMFAR;
+        uint32_t address = MMFAR; // TODO: Compute ALL addresses for each instruction 
         // 4. ensure page(s) resident (page-in / evict / zero-fill)
-        int pt_i = 
+//        int pt_i =  
 
 
     }
@@ -92,5 +103,14 @@ void vm_fault_handler(uint32_t* hw, uint32_t* saved, uint32_t exc_return) {
     // 7. advance PC (2 or 4); handle/reject IT block
     // 8. clear CFSR MemManage bits 
 
-
 }
+
+// TODO
+void ld_literal_pool(address_struct a) {}
+void ld_st_single_registerOff(address_struct a) {}
+void ld_st_single_wordOrByte(address_struct a) {}
+void ld_st_halfW(address_struct a) {}
+void st_multiple(address_struct a) {}
+void ld_multiple(address_struct a) {}
+
+

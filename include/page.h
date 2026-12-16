@@ -5,8 +5,8 @@
 #error "PAGE_SIZE is not defined. Define it in the compile command (using -D) in multiples of 512 bytes"
 #endif
 
-#ifndef DED_MEM
-#error "Please define amount of dedicated virtual memory using -DDED_MEM=, in multiples of PAGE_SIZE"
+#ifndef V_MEM
+#error "Please define amount of dedicated virtual memory using -DV_MEM=, in multiples of PAGE_SIZE"
 #endif
 
 #include "sd.h"
@@ -33,5 +33,11 @@ extern pte_t pageTable[]; // Define with size (SD_BLOCK_SIZE * card.block_count)
 
 // Bit map, keeping track of pages that have been written to 
 extern uint8_t written[]; // Define with size PAGES/8
+
+// Hands the library an SD card that sd_init() has already set up. Call once,
+// before any virtual memory access. The card must stay alive (e.g. static)
+// for as long as the VM is used. Returns 0 on success, -1 if the card is NULL,
+// not initialized, or smaller than V_MEM.
+int vm_init(sd_card_t *card);
 
 #endif // PAGE_H
