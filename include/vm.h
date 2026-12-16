@@ -1,18 +1,13 @@
+#ifndef VM_H
+#define VM_H
+
 #include <stdint.h>
 
-void vm_fault_handler(uint32_t* hw, uint32_t* saved, uint32_t exc_return);
+// MemManage fault handler; called from isr_memmanage (fault_entry.S)
+void vm_fault_handler(uint32_t *hw, uint32_t *saved, uint32_t exc_return);
 
-typedef struct {
-    int address_count;
-    uint32_t addresses[2];
-} address_struct;
-
-void ld_literal_pool(address_struct a);
-void ld_st_single_registerOff(address_struct a);
-void ld_st_single_wordOrByte(address_struct a);
-void ld_st_halfW(address_struct a);
-void st_multiple(address_struct a);
-void ld_multiple(address_struct a);
-
+// Called on a fault the VM can't handle. The library's default disables
+// interrupts and loops; define your own to override it.
 void panic_handler(void);
 
+#endif // VM_H

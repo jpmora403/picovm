@@ -1,9 +1,42 @@
+#include <stdbool.h>
 #include <stdint.h>
 #include "vm.h"
 
 #define CFSR   (*(volatile uint32_t *)0xE000ED28)
 #define MMFAR  (*(volatile uint32_t *)0xE000ED34)
-#define MMFAR  (*(volatile uint32_t *)0xE000ED34)
+
+#define CFSR_DACCVIOL   (1u << 1)
+#define CFSR_MMARVALID  (1u << 7)
+#define CFSR_MMFSR_MASK 0xFFu        // MemManage status bits, write 1 to clear
+
+#define EXC_RETURN_FTYPE (1u << 4)   // 0 = extended (FP) frame
+#define XPSR_ALIGN_PAD   (1u << 9)   // 1 = 4 bytes of padding above the frame
+#define XPSR_IT_MASK     ((0x3Fu << 10) | (0x3u << 25))  // IT/ICI bits
+
+// Everything the decoders need to read the faulting code's registers.
+typedef struct {
+    uint32_t *hw;          // hardware-stacked frame
+    uint32_t *saved;       // stub-pushed r3-r11, EXC_RETURN
+    uint32_t  exc_return;
+} fault_ctx_t;
+
+// One decoded load/store. Every decoder fills this in; vm_execute() carries
+// it out, so the paging, transfer, writeback and PC logic exists only once.
+typedef struct {
+    uint8_t  len;        // instruction length in bytes: 2 or 4
+    bool     load;       // true = load, false = store
+    uint8_t  size;       // bytes per register: 1, 2 or 4
+    bool     sign_ext;   // LDRSB / LDRSH
+    uint16_t reglist;    // bit n set = register n is transferred, lowest
+                         // register at the lowest address (single LDR/STR:
+                         // just 1u << Rt)
+    bool     dual;       // LDRD/STRD: transfer rt[0] then rt[1] instead of
+    uint8_t  rt[2];      // reglist (they need not be in ascending order)
+    uint32_t addr;       // first byte accessed
+    bool     writeback;  // write new_base to rn after the transfer
+    uint8_t  rn;         // base register
+    uint32_t new_base;
+} mem_op_t;
 
 /*
  * vm_fault_handler(uint32_t *hw, uint32_t *saved, uint32_t exc_return)
@@ -67,50 +100,444 @@
  *   - Bare-metal Pico: hw and saved are both on MSP, saved directly below hw.
  *     With an RTOS, hw may be on a task's PSP while saved is on MSP.
  */
-void vm_fault_handler(uint32_t* hw, uint32_t* saved, uint32_t exc_return) {
-    // 1. classify: CFSR bits, MMFAR in range, not from an ISR
-    uint32_t cfsr = CFSR;
-    if ((cfsr & (1u << 1)) && (cfsr & (1u << 7))) {   // DACCVIOL && MMARVALID
-        uint32_t addr = MMFAR;
-        // 2. decode instruction
-        uint16_t* pc = (uint16_t*)hw[6];
-        uint16_t halfw1 = pc[0];
-        address_struct address_data = {.address_count = 0}; 
-        if ((halfw1 >> 11) >= 0x1D) { // 32 bit instruction
-            
-        } else { // 16 bit instruction
-            // Find group
-            if ((halfw1 & 0xF800) == 0x4800) ld_literal_pool(address_data); else
-            if ((halfw1 & 0xF000) == 0x5000) ld_st_single_registerOff(address_data); else
-            if ((halfw1 & 0xE000) == 0x6000) ld_st_single_wordOrByte(address_data); else
-            if ((halfw1 & 0xE000) == 0x8000) ld_st_halfW(address_data); else
-            if ((halfw1 & 0xF800) == 0xC000) st_multiple(address_data); else
-            if ((halfw1 & 0xF800) == 0xC800) ld_multiple(address_data);
-            else panic_handler();
-        }
-        // 3. compute effective address(es); assert matches MMFAR
-        uint32_t address = MMFAR; // TODO: Compute ALL addresses for each instruction 
-        // 4. ensure page(s) resident (page-in / evict / zero-fill)
-//        int pt_i =  
 
+// ---------------------------------------------------------------------------
+// Register access (see the table above)
+// ---------------------------------------------------------------------------
 
+// Value of register n as the faulting instruction sees it. r15 reads as the
+// instruction's address + 4 (Thumb); PC-relative decoders also align it down
+// to a word (see pc_base).
+static uint32_t reg_read(const fault_ctx_t *ctx, unsigned n) {
+    if (n <= 3)  return ctx->hw[n];
+    if (n <= 11) return ctx->saved[n - 3];
+    switch (n) {
+    case 12: return ctx->hw[4];
+    case 13: {
+        uint32_t sp = (uint32_t)ctx->hw + 32;
+        if (!(ctx->exc_return & EXC_RETURN_FTYPE)) sp += 72;
+        if (ctx->hw[7] & XPSR_ALIGN_PAD)            sp += 4;
+        return sp;
     }
-    // 2. decode instruction at hw[6]
-    // 3. compute effective address(es); assert matches MMFAR
-    // 4. ensure page(s) resident (page-in / evict / zero-fill)
-    // 5. perform load/store against cache slot(s)
-    // 6. base register writeback, if any
-    // 7. advance PC (2 or 4); handle/reject IT block
-    // 8. clear CFSR MemManage bits 
-
+    case 14: return ctx->hw[5];
+    default: return ctx->hw[6] + 4;
+    }
 }
 
-// TODO
-void ld_literal_pool(address_struct a) {}
-void ld_st_single_registerOff(address_struct a) {}
-void ld_st_single_wordOrByte(address_struct a) {}
-void ld_st_halfW(address_struct a) {}
-void st_multiple(address_struct a) {}
-void ld_multiple(address_struct a) {}
+// Write register n; takes effect when the handler returns. SP and PC are not
+// writable here: moving SP would mean moving the stacked frame, and loading
+// PC needs interworking. vm_execute() rejects ops that would need either.
+static void reg_write(const fault_ctx_t *ctx, unsigned n, uint32_t value) {
+    if (n <= 3)       ctx->hw[n] = value;
+    else if (n <= 11) ctx->saved[n - 3] = value;
+    else if (n == 12) ctx->hw[4] = value;
+    else if (n == 14) ctx->hw[5] = value;
+    else              panic_handler();
+}
 
+// Base for PC-relative (literal) addressing: Align(PC, 4)
+static uint32_t pc_base(const fault_ctx_t *ctx) {
+    return reg_read(ctx, 15) & ~3u;
+}
 
+// ---------------------------------------------------------------------------
+// Decoders: fill in *op from the instruction; return false if the encoding is
+// not a load/store they handle. vm_decode() has already zeroed *op and set
+// len. Each decoder sets load, size, sign_ext, reglist (or dual/rt), addr,
+// and writeback/rn/new_base if the instruction updates its base register.
+//
+// Bit layouts are from the ARMv8-M Architecture Reference Manual, T32
+// instruction set encoding.
+// ---------------------------------------------------------------------------
+
+// LDR (literal) T1: 01001 Rt:3 imm8
+static bool decode_ld_literal_pool(uint16_t insn, const fault_ctx_t *ctx, mem_op_t *op) {
+    unsigned rt   = (insn >> 8) & 7;
+    unsigned imm8 = insn & 0xFF;
+
+    op->load    = true;
+    op->size    = 4;
+    op->reglist = 1u << rt;
+    op->addr    = pc_base(ctx) + (imm8 << 2);
+    return true;
+}
+
+// Load/store (register offset): 0101 opB:3 Rm:3 Rn:3 Rt:3
+static bool decode_ld_st_single_registerOff(uint16_t insn, const fault_ctx_t *ctx, mem_op_t *op) {
+    // opB -> {load, size, sign_ext}
+    static const struct { bool load; uint8_t size; bool sign_ext; } kinds[8] = {
+        { false, 4, false },  // 000 STR
+        { false, 2, false },  // 001 STRH
+        { false, 1, false },  // 010 STRB
+        { true,  1, true  },  // 011 LDRSB
+        { true,  4, false },  // 100 LDR
+        { true,  2, false },  // 101 LDRH
+        { true,  1, false },  // 110 LDRB
+        { true,  2, true  },  // 111 LDRSH
+    };
+    unsigned opB = (insn >> 9) & 7;
+    unsigned rm  = (insn >> 6) & 7;
+    unsigned rn  = (insn >> 3) & 7;
+    unsigned rt  = insn & 7;
+
+    op->load     = kinds[opB].load;
+    op->size     = kinds[opB].size;
+    op->sign_ext = kinds[opB].sign_ext;
+    op->reglist  = 1u << rt;
+    op->addr     = reg_read(ctx, rn) + reg_read(ctx, rm);
+    return true;
+}
+
+// STR/LDR/STRB/LDRB (immediate) T1: 011 B L imm5 Rn:3 Rt:3
+static bool decode_ld_st_single_wordOrByte(uint16_t insn, const fault_ctx_t *ctx, mem_op_t *op) {
+    bool     byte = (insn >> 12) & 1;
+    unsigned imm5 = (insn >> 6) & 0x1F;
+    unsigned rn   = (insn >> 3) & 7;
+    unsigned rt   = insn & 7;
+
+    op->load    = (insn >> 11) & 1;
+    op->size    = byte ? 1 : 4;
+    op->reglist = 1u << rt;
+    op->addr    = reg_read(ctx, rn) + imm5 * op->size;   // imm5 is scaled by size
+    return true;
+}
+
+// Two groups share the 100x prefix:
+//   STRH/LDRH (immediate) T1:   1000 L imm5 Rn:3 Rt:3
+//   STR/LDR (SP-relative) T2:   1001 L Rt:3 imm8
+static bool decode_ld_st_halfW(uint16_t insn, const fault_ctx_t *ctx, mem_op_t *op) {
+    op->load = (insn >> 11) & 1;
+
+    if (insn & (1u << 12)) {   // SP-relative word
+        unsigned rt   = (insn >> 8) & 7;
+        unsigned imm8 = insn & 0xFF;
+        op->size    = 4;
+        op->reglist = 1u << rt;
+        op->addr    = reg_read(ctx, 13) + (imm8 << 2);
+    } else {                   // halfword
+        unsigned imm5 = (insn >> 6) & 0x1F;
+        unsigned rn   = (insn >> 3) & 7;
+        unsigned rt   = insn & 7;
+        op->size    = 2;
+        op->reglist = 1u << rt;
+        op->addr    = reg_read(ctx, rn) + (imm5 << 1);
+    }
+    return true;
+}
+
+// STM (STMIA) T1: 11000 Rn:3 reglist:8. Always writes back.
+static bool decode_st_multiple(uint16_t insn, const fault_ctx_t *ctx, mem_op_t *op) {
+    unsigned rn   = (insn >> 8) & 7;
+    uint16_t list = insn & 0xFF;
+    if (list == 0)
+        return false;          // UNPREDICTABLE
+
+    op->load      = false;
+    op->size      = 4;
+    op->reglist   = list;
+    op->addr      = reg_read(ctx, rn);
+    op->writeback = true;
+    op->rn        = rn;
+    op->new_base  = op->addr + 4u * __builtin_popcount(list);
+    return true;
+}
+
+// LDM (LDMIA) T1: 11001 Rn:3 reglist:8. Writes back only if Rn is not in
+// the list (if it is, the loaded value wins).
+static bool decode_ld_multiple(uint16_t insn, const fault_ctx_t *ctx, mem_op_t *op) {
+    unsigned rn   = (insn >> 8) & 7;
+    uint16_t list = insn & 0xFF;
+    if (list == 0)
+        return false;          // UNPREDICTABLE
+
+    op->load      = true;
+    op->size      = 4;
+    op->reglist   = list;
+    op->addr      = reg_read(ctx, rn);
+    op->writeback = !(list & (1u << rn));
+    op->rn        = rn;
+    op->new_base  = op->addr + 4u * __builtin_popcount(list);
+    return true;
+}
+
+// LDM/STM (IA and DB), 32-bit:
+//   hw1: 1110 100 op:2 0 W L Rn:4     op 01 = IA, 10 = DB
+//   hw2: P M 0 reglist:13             (P, M = PC, LR)
+static bool decode_32_multiple(uint16_t hw1, uint16_t hw2, const fault_ctx_t *ctx, mem_op_t *op) {
+    unsigned mode = (hw1 >> 7) & 3;
+    bool     w    = (hw1 >> 5) & 1;
+    bool     load = (hw1 >> 4) & 1;
+    unsigned rn   = hw1 & 0xF;
+    uint16_t list = hw2;
+
+    if (mode != 1 && mode != 2)              // 00 / 11: other instructions
+        return false;
+    if (rn == 15 || __builtin_popcount(list) < 2 || (list & (1u << 13)))
+        return false;                        // UNPREDICTABLE
+    if (!load && (list & (1u << 15)))
+        return false;                        // STM can't store PC
+
+    uint32_t base  = reg_read(ctx, rn);
+    uint32_t bytes = 4u * __builtin_popcount(list);
+
+    op->load      = load;
+    op->size      = 4;
+    op->reglist   = list;
+    op->addr      = (mode == 1) ? base : base - bytes;
+    op->writeback = w && !(load && (list & (1u << rn)));
+    op->rn        = rn;
+    op->new_base  = (mode == 1) ? base + bytes : base - bytes;
+    return true;
+}
+
+// LDRD/STRD (immediate and literal):
+//   hw1: 1110 100 P U 1 W L Rn:4
+//   hw2: Rt:4 Rt2:4 imm8
+// P == 0 && W == 0 is the exclusive/table-branch group instead.
+static bool decode_32_dual(uint16_t hw1, uint16_t hw2, const fault_ctx_t *ctx, mem_op_t *op) {
+    bool     p    = (hw1 >> 8) & 1;
+    bool     u    = (hw1 >> 7) & 1;
+    bool     w    = (hw1 >> 5) & 1;
+    bool     load = (hw1 >> 4) & 1;
+    unsigned rn   = hw1 & 0xF;
+    unsigned rt   = (hw2 >> 12) & 0xF;
+    unsigned rt2  = (hw2 >> 8) & 0xF;
+    uint32_t off  = (hw2 & 0xFF) << 2;
+
+    if (!p && !w)
+        return false;                        // LDREX/STREX/TBB/... not handled
+    if (rn == 15 && (!load || w))
+        return false;                        // literal form is load-only, no writeback
+
+    uint32_t base   = (rn == 15) ? pc_base(ctx) : reg_read(ctx, rn);
+    uint32_t offset = u ? base + off : base - off;
+
+    op->load      = load;
+    op->size      = 4;
+    op->dual      = true;
+    op->rt[0]     = rt;
+    op->rt[1]     = rt2;
+    op->addr      = p ? offset : base;
+    op->writeback = w;
+    op->rn        = rn;
+    op->new_base  = offset;
+    return true;
+}
+
+// Single-register loads/stores, 32-bit:
+//   hw1: 1111 100 S A size:2 L Rn:4
+//     S = sign-extend (LDRSB/LDRSH), size 00 byte, 01 half, 10 word
+//   A == 1:               hw2: Rt:4 imm12                 Rn + imm12
+//   A == 0, hw2[11] == 1: hw2: Rt:4 1 P U W imm8          pre/post-index, +/-imm8
+//   A == 0, hw2[11:6]==0: hw2: Rt:4 000000 imm2 Rm:4      Rn + (Rm << imm2)
+//   Rn == 15 (loads):     A is U instead;                 Align(PC,4) +/- imm12
+static bool decode_32_single(uint16_t hw1, uint16_t hw2, const fault_ctx_t *ctx, mem_op_t *op) {
+    bool     s    = (hw1 >> 8) & 1;
+    bool     a    = (hw1 >> 7) & 1;
+    unsigned sz   = (hw1 >> 5) & 3;
+    bool     load = (hw1 >> 4) & 1;
+    unsigned rn   = hw1 & 0xF;
+    unsigned rt   = (hw2 >> 12) & 0xF;
+
+    if (sz == 3 || (s && (!load || sz == 2)))
+        return false;                        // not a load/store encoding
+    if (load && rt == 15 && sz != 2)
+        return false;                        // PLD/PLI hints: these don't fault
+
+    op->load     = load;
+    op->size     = 1u << sz;
+    op->sign_ext = s;
+    op->reglist  = 1u << rt;
+
+    if (rn == 15) {                          // literal
+        if (!load)
+            return false;
+        uint32_t imm12 = hw2 & 0xFFF;
+        op->addr = a ? pc_base(ctx) + imm12 : pc_base(ctx) - imm12;
+        return true;
+    }
+
+    uint32_t base = reg_read(ctx, rn);
+
+    if (a) {                                 // positive imm12
+        op->addr = base + (hw2 & 0xFFF);
+    } else if (hw2 & (1u << 11)) {           // imm8, P U W
+        bool     p    = (hw2 >> 10) & 1;
+        bool     u    = (hw2 >> 9) & 1;
+        bool     w    = (hw2 >> 8) & 1;
+        uint32_t imm8 = hw2 & 0xFF;
+        if (!p && !w)
+            return false;                    // UNDEFINED
+        // P=1 U=1 W=0 is LDRT/STRT (unprivileged); treated as a plain access
+        uint32_t offset = u ? base + imm8 : base - imm8;
+        op->addr      = p ? offset : base;
+        op->writeback = w;
+        op->rn        = rn;
+        op->new_base  = offset;
+    } else if (((hw2 >> 6) & 0x3F) == 0) {   // register offset
+        unsigned rm   = hw2 & 0xF;
+        unsigned imm2 = (hw2 >> 4) & 3;
+        if (rm == 13 || rm == 15)
+            return false;                    // UNPREDICTABLE
+        op->addr = base + (reg_read(ctx, rm) << imm2);
+    } else {
+        return false;
+    }
+    return true;
+}
+
+// 32-bit loads and stores
+static bool decode_32bit(uint16_t hw1, uint16_t hw2, const fault_ctx_t *ctx, mem_op_t *op) {
+    if ((hw1 & 0xFE40) == 0xE800) return decode_32_multiple(hw1, hw2, ctx, op);  // 1110 100x x0xx
+    if ((hw1 & 0xFE40) == 0xE840) return decode_32_dual(hw1, hw2, ctx, op);      // 1110 100x x1xx
+    if ((hw1 & 0xFE00) == 0xF800) return decode_32_single(hw1, hw2, ctx, op);    // 1111 100x xxxx
+    return false;
+}
+
+// Decode the instruction at the faulting PC. Returns false if it isn't a
+// load or store the VM handles.
+static bool vm_decode(const fault_ctx_t *ctx, mem_op_t *op) {
+    const uint16_t *pc = (const uint16_t *)ctx->hw[6];
+    uint16_t hw1 = pc[0];
+
+    *op = (mem_op_t){0};
+
+    if ((hw1 >> 11) >= 0x1D) {   // 0b11101, 0b11110, 0b11111: 32-bit
+        op->len = 4;
+        return decode_32bit(hw1, pc[1], ctx, op);
+    }
+
+    op->len = 2;
+    if ((hw1 & 0xF800) == 0x4800) return decode_ld_literal_pool(hw1, ctx, op);
+    if ((hw1 & 0xF000) == 0x5000) return decode_ld_st_single_registerOff(hw1, ctx, op);
+    if ((hw1 & 0xE000) == 0x6000) return decode_ld_st_single_wordOrByte(hw1, ctx, op);
+    if ((hw1 & 0xE000) == 0x8000) return decode_ld_st_halfW(hw1, ctx, op);
+    if ((hw1 & 0xF800) == 0xC000) return decode_st_multiple(hw1, ctx, op);
+    if ((hw1 & 0xF800) == 0xC800) return decode_ld_multiple(hw1, ctx, op);
+    return false;
+}
+
+// ---------------------------------------------------------------------------
+// Execution
+// ---------------------------------------------------------------------------
+
+// Physical address of virtual byte vaddr. Its page must already be resident.
+static uint8_t *vm_translate(uint32_t vaddr) {
+    (void)vaddr;
+    // TODO: look up vaddr's page in pageTable (page.c) and return
+    //       frame + (vaddr % PAGE_SIZE); mark the page accessed.
+    panic_handler();
+    return 0;
+}
+
+// Make every page overlapping [addr, addr + span) resident.
+static void vm_page_in_range(uint32_t addr, uint32_t span) {
+    (void)addr; (void)span;
+    // TODO: for each page from addr / PAGE_SIZE to (addr + span - 1) / PAGE_SIZE,
+    //       page it in (evicting if needed; zero-fill if never written). Pin
+    //       them until the transfer is done so one can't evict another.
+}
+
+// Byte-by-byte, so an access that crosses a page boundary still works.
+// Little-endian, like the core.
+static uint32_t vm_load(uint32_t vaddr, unsigned size) {
+    uint32_t v = 0;
+    for (unsigned i = 0; i < size; i++)
+        v |= (uint32_t)*vm_translate(vaddr + i) << (8 * i);
+    return v;
+}
+
+static void vm_store(uint32_t vaddr, uint32_t v, unsigned size) {
+    for (unsigned i = 0; i < size; i++)
+        *vm_translate(vaddr + i) = (uint8_t)(v >> (8 * i));
+    // TODO: mark the page(s) dirty (here or in vm_translate with a flag)
+}
+
+// Carry out a decoded load/store as if the faulting instruction had run.
+static void vm_execute(const fault_ctx_t *ctx, const mem_op_t *op) {
+    // Registers in transfer order (one per op->size bytes, increasing address)
+    uint8_t  regs[16];
+    unsigned count = 0;
+    if (op->dual) {
+        regs[count++] = op->rt[0];
+        regs[count++] = op->rt[1];
+    } else {
+        for (unsigned r = 0; r < 16; r++)
+            if (op->reglist & (1u << r))
+                regs[count++] = (uint8_t)r;
+    }
+    uint32_t span = op->size * count;
+
+    // Not supported (yet): loading PC or SP, writing back SP, or any op
+    // inside an IT block (its condition would have to be evaluated here).
+    bool loads_pc_or_sp = false;
+    for (unsigned i = 0; i < count; i++)
+        if (regs[i] == 13 || regs[i] == 15)
+            loads_pc_or_sp = op->load;
+    if (count == 0 || loads_pc_or_sp
+        || (op->writeback && op->rn == 13)
+        || (ctx->hw[7] & XPSR_IT_MASK))
+        panic_handler();
+
+    // The faulting address must fall inside what we decoded
+    uint32_t mmfar = MMFAR;
+    if (mmfar - op->addr >= span)   // unsigned: also catches mmfar < addr
+        panic_handler();
+
+    vm_page_in_range(op->addr, span);
+
+    // Stores read every register before writeback changes the base
+    uint32_t a = op->addr;
+    for (unsigned i = 0; i < count; i++) {
+        if (op->load) {
+            uint32_t v = vm_load(a, op->size);
+            if (op->sign_ext && op->size < 4) {
+                uint32_t sign = 1u << (8 * op->size - 1);
+                v = (v ^ sign) - sign;
+            }
+            reg_write(ctx, regs[i], v);
+        } else {
+            vm_store(a, reg_read(ctx, regs[i]), op->size);
+        }
+        a += op->size;
+    }
+
+    // TODO: unpin the pages pinned by vm_page_in_range()
+
+    if (op->writeback)
+        reg_write(ctx, op->rn, op->new_base);
+
+    ctx->hw[6] += op->len;   // resume after the emulated instruction
+}
+
+// ---------------------------------------------------------------------------
+// Fault entry (called from isr_memmanage in fault_entry.S)
+// ---------------------------------------------------------------------------
+
+void vm_fault_handler(uint32_t *hw, uint32_t *saved, uint32_t exc_return) {
+    fault_ctx_t ctx = { .hw = hw, .saved = saved, .exc_return = exc_return };
+    uint32_t cfsr = CFSR;
+
+    // 1. Classify: only data access faults with a valid address are ours
+    //    TODO: also check MMFAR is inside the virtual region, and that the
+    //          fault didn't come from an ISR (EXC_RETURN bit 3 == 0)
+    if (!(cfsr & CFSR_DACCVIOL) || !(cfsr & CFSR_MMARVALID))
+        panic_handler();
+
+    // 2. Decode the faulting instruction
+    mem_op_t op;
+    if (!vm_decode(&ctx, &op))
+        panic_handler();
+
+    // 3-7. Page in, transfer, writeback, advance PC
+    vm_execute(&ctx, &op);
+
+    // 8. Clear the MemManage status bits (write 1 to clear)
+    CFSR = cfsr & CFSR_MMFSR_MASK;
+}
+
+// Default: stop with interrupts off. Define your own panic_handler to override.
+__attribute__((weak)) void panic_handler(void) {
+    __asm volatile ("cpsid i");
+    for (;;) { }
+}
