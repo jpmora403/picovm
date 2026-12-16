@@ -10,12 +10,13 @@ set(CMAKE_C_STANDARD 11)
 pico_sdk_init()
 
 set(PAGE_SIZE 4096 CACHE STRING "VM page size in bytes (multiple of 512)")
+set(V_MEM 16777216 CACHE STRING "Virtual memory size in bytes (multiple of PAGE_SIZE)")
 
 # VM library
 file(GLOB PICOVM_SRCS CONFIGURE_DEPENDS src/*.c)
 add_library(picovm STATIC ${PICOVM_SRCS})
 target_include_directories(picovm PUBLIC include)
-target_compile_definitions(picovm PUBLIC PAGE_SIZE=${PAGE_SIZE})
+target_compile_definitions(picovm PUBLIC PAGE_SIZE=${PAGE_SIZE} V_MEM=${V_MEM})
 target_compile_options(picovm PRIVATE -Wall -Wextra)
 
 # SD card over SPI (Pico-only drivers)

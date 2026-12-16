@@ -1,11 +1,17 @@
 PAGE_SIZE ?= 1024
 
+V_MEM ?= 16777216
+
 PICO_BUILD := build/pico# CMake (Pico SDK) build directory
+
+# Configure CMake on every lib/firmware build so the values above always reach
+# the Pico build (unchanged values recompile nothing)
+CMAKE_CONFIGURE := cmake -S . -B $(PICO_BUILD) -DPAGE_SIZE=$(PAGE_SIZE) -DV_MEM=$(V_MEM)
 
 SRCS := $(wildcard src/*.c)
 
 # Flags shared by both builds
-COMMON_CFLAGS := -O2 -Wall -Wextra -Iinclude -DPAGE_SIZE=$(PAGE_SIZE)
+COMMON_CFLAGS := -O2 -Wall -Wextra -Iinclude -DPAGE_SIZE=$(PAGE_SIZE) -DV_MEM=$(V_MEM)
 
 # ---- ARM (target) build ----
 ARM_CROSS   ?= arm-none-eabi-
@@ -33,7 +39,8 @@ all: lib
 
 # ---- ARM rules ----
 # Built by CMake: the library uses the SD driver, which needs the Pico SDK
-lib: $(PICO_BUILD)/CMakeCache.txt
+lib:
+	$(CMAKE_CONFIGURE)
 	cmake --build $(PICO_BUILD) --target picovm -j
 
 build/arm/picovm.a: $(ARM_OBJS) $(ARM_ASM_OBJS)
@@ -65,11 +72,9 @@ build/host/%.o: src/%.c | build/host
 FW         ?= picovm_fw# which firmware `make flash` loads, e.g. FW=sd_test
 PICO_UF2   := $(PICO_BUILD)/$(FW).uf2
 
-firmware: $(PICO_BUILD)/CMakeCache.txt
+firmware:
+	$(CMAKE_CONFIGURE)
 	cmake --build $(PICO_BUILD) -j
-
-$(PICO_BUILD)/CMakeCache.txt: CMakeLists.txt
-	cmake -S . -B $(PICO_BUILD)
 
 # Give the Pico back to Windows if `make monitor` attached it to WSL
 flash: firmware
@@ -85,7 +90,13 @@ monitor:
 build/arm build/arm/arch build/host exe:
 	mkdir -p $@
 
+# Removes build outputs; keeps CMake's configuration in $(PICO_BUILD)
 clean:
 	rm -rf build/arm build/host exe/*
+	if [ -f $(PICO_BUILD)/CMakeCache.txt ]; then cmake --build $(PICO_BUILD) --target clean; fi
 
-.PHONY: all lib test clean firmware flash monitor
+# Also removes the CMake build directory (next build reconfigures from scratch)
+distclean: clean
+	rm -rf $(PICO_BUILD)
+
+.PHONY: all lib test clean distclean firmware flash monitor
