@@ -1,5 +1,7 @@
 PAGE_SIZE ?= 1024
 
+PICO_BUILD := build/pico# CMake (Pico SDK) build directory
+
 SRCS := $(wildcard src/*.c)
 
 # Flags shared by both builds
@@ -30,7 +32,9 @@ HOST_OBJS    := $(patsubst src/%.c,build/host/%.o,$(SRCS))
 all: lib
 
 # ---- ARM rules ----
-lib: build/arm/picovm.a
+# Built by CMake: the library uses the SD driver, which needs the Pico SDK
+lib: $(PICO_BUILD)/CMakeCache.txt
+	cmake --build $(PICO_BUILD) --target picovm -j
 
 build/arm/picovm.a: $(ARM_OBJS) $(ARM_ASM_OBJS)
 	$(ARM_AR) rcs $@ $^
@@ -58,7 +62,6 @@ build/host/%.o: src/%.c | build/host
 	$(HOST_CC) $(COMMON_CFLAGS) $(HOST_CFLAGS) -c $< -o $@
 
 # ---- Pico 2 firmware (CMake + Pico SDK) ----
-PICO_BUILD := build/pico
 FW         ?= picovm_fw# which firmware `make flash` loads, e.g. FW=sd_test
 PICO_UF2   := $(PICO_BUILD)/$(FW).uf2
 

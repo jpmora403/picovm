@@ -24,6 +24,9 @@ target_include_directories(sd PUBLIC drivers)
 target_link_libraries(sd PUBLIC pico_stdlib hardware_spi)
 target_compile_options(sd PRIVATE -Wall -Wextra)
 
+# The VM library uses the SD driver (and through it the Pico SDK)
+target_link_libraries(picovm PUBLIC sd)
+
 # Firmware images: printf over USB serial, .uf2/.bin/.hex outputs
 function(picovm_firmware name)
     pico_enable_stdio_usb(${name} 1)
