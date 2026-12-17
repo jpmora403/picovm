@@ -74,9 +74,11 @@ build/host/%.o: src/%.c | build/host
 FW         ?= picovm_fw# which firmware `make flash` loads, e.g. FW=sd_test
 PICO_UF2   := $(PICO_BUILD)/$(FW).uf2
 
+# Builds only the image `make flash` loads (FW=...), so one broken
+# firmware doesn't block the others
 firmware:
 	$(CMAKE_CONFIGURE)
-	cmake --build $(PICO_BUILD) -j
+	cmake --build $(PICO_BUILD) --target $(FW) -j
 
 # Give the Pico back to Windows if `make monitor` attached it to WSL
 flash: firmware

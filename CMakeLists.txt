@@ -57,7 +57,7 @@ target_link_libraries(picovm_fw picovm pico_stdlib)
 picovm_firmware(picovm_fw)
 
 add_executable(vector_test examples/vector_test.cpp)
-target_link_libraries(vector_test picovm pico_stdlib)
+target_link_libraries(vector_test picovm pico_stdlib hardware_watchdog hardware_exception)
 picovm_firmware(vector_test)
 
 add_executable(sd_test examples/sd_test.c)
