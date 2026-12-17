@@ -17,6 +17,10 @@
 #include <stdint.h>
 #include "spi_dev.h"
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 #define SD_BLOCK_SIZE 512u
 
 typedef enum {
@@ -75,5 +79,9 @@ static inline uint64_t sd_capacity_bytes(const sd_card_t *card) {
 
 const char *sd_strerror(sd_err_t err);
 const char *sd_type_name(sd_type_t type);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif

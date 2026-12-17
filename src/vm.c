@@ -1,14 +1,32 @@
 #include <stdbool.h>
 #include <stdint.h>
+#include <string.h>
 #include "vm.h"
+#include "page.h"
+#include "hardware/exception.h"
+#include "hardware/sync.h"
 
+#define SHCSR  (*(volatile uint32_t *)0xE000ED24)
 #define CFSR   (*(volatile uint32_t *)0xE000ED28)
 #define MMFAR  (*(volatile uint32_t *)0xE000ED34)
+
+// ARMv8-M MPU (the calling core's; Secure view when running Secure)
+#define MPU_TYPE   (*(volatile uint32_t *)0xE000ED90)
+#define MPU_CTRL   (*(volatile uint32_t *)0xE000ED94)
+#define MPU_RNR    (*(volatile uint32_t *)0xE000ED98)
+#define MPU_RBAR   (*(volatile uint32_t *)0xE000ED9C)
+#define MPU_RLAR   (*(volatile uint32_t *)0xE000EDA0)
+#define MPU_MAIR0  (*(volatile uint32_t *)0xE000EDC0)
+#define MPU_MAIR1  (*(volatile uint32_t *)0xE000EDC4)
+
+#define SHCSR_MEMFAULTENA (1u << 16)
+#define MPU_CTRL_ENABLE   (1u << 0)
 
 #define CFSR_DACCVIOL   (1u << 1)
 #define CFSR_MMARVALID  (1u << 7)
 #define CFSR_MMFSR_MASK 0xFFu        // MemManage status bits, write 1 to clear
 
+#define EXC_RETURN_MODE  (1u << 3)   // 1 = fault came from thread mode
 #define EXC_RETURN_FTYPE (1u << 4)   // 0 = extended (FP) frame
 #define XPSR_ALIGN_PAD   (1u << 9)   // 1 = 4 bytes of padding above the frame
 #define XPSR_IT_MASK     ((0x3Fu << 10) | (0x3u << 25))  // IT/ICI bits
@@ -422,20 +440,64 @@ static bool vm_decode(const fault_ctx_t *ctx, mem_op_t *op) {
 // ---------------------------------------------------------------------------
 
 // Physical address of virtual byte vaddr. Its page must already be resident.
-static uint8_t *vm_translate(uint32_t vaddr) {
-    (void)vaddr;
-    // TODO: look up vaddr's page in pageTable (page.c) and return
-    //       frame + (vaddr % PAGE_SIZE); mark the page accessed.
-    panic_handler();
-    return 0;
+// Marks the frame accessed, and dirty if this is a write.
+static uint8_t *vm_translate(uint32_t vaddr, bool write) {
+    uint32_t vpage = (vaddr - VM_BASE) / PAGE_SIZE;
+    if (vpage >= PAGES)
+        panic_handler();                     // outside the virtual region
+
+    uint16_t f = pageTable[vpage].frame;
+    if (f == NO_FRAME)
+        panic_handler();                     // vm_page_in_range() missed it
+
+    frameTable[f].accessed = true;
+    if (write)
+        frameTable[f].dirty = true;
+    return &frames[f][(vaddr - VM_BASE) % PAGE_SIZE];
 }
 
-// Make every page overlapping [addr, addr + span) resident.
+// Make every page overlapping [addr, addr + span) resident, and pin each one
+// so that loading one page can't evict another. vm_unpin_range() releases
+// them once the transfer is done. An access spans at most 2 pages (largest is
+// a 64-byte LDM/STM; PAGE_SIZE >= 512).
 static void vm_page_in_range(uint32_t addr, uint32_t span) {
-    (void)addr; (void)span;
-    // TODO: for each page from addr / PAGE_SIZE to (addr + span - 1) / PAGE_SIZE,
-    //       page it in (evicting if needed; zero-fill if never written). Pin
-    //       them until the transfer is done so one can't evict another.
+    uint32_t first = (addr - VM_BASE) / PAGE_SIZE;
+    uint32_t last  = (addr + span - 1 - VM_BASE) / PAGE_SIZE;
+    if (first >= PAGES || last >= PAGES)
+        panic_handler();               // access not entirely in the virtual region
+
+    for (uint32_t vp = first; vp <= last; vp++) {
+        uint16_t f = pageTable[vp].frame;
+
+        if (f == NO_FRAME) {
+            // Find an empty frame, or evict one
+            for (uint16_t i = 0; i < NFRAMES; i++)
+                if (!frameTable[i].valid) { f = i; break; }
+            if (f == NO_FRAME)
+                f = find_swap();
+
+            // Fill it: from the card if this page was ever written, else zeros
+            if (written[vp / 8] & (1u << (vp % 8)))
+                page_read(vp, frames[f]);
+            else
+                memset(frames[f], 0, PAGE_SIZE);
+
+            pageTable[vp].frame = f;
+            frameTable[f] = (fte_t){ .vpage = vp, .valid = true };   // clean
+        }
+
+        frameTable[f].pinned = true;   // resident or just loaded: pin either way
+    }
+}
+
+// Release the pins taken by vm_page_in_range() for the same range. The pages
+// are still resident, so the page table still points at their frames.
+static void vm_unpin_range(uint32_t addr, uint32_t span) {
+    uint32_t first = (addr - VM_BASE) / PAGE_SIZE;
+    uint32_t last  = (addr + span - 1 - VM_BASE) / PAGE_SIZE;
+
+    for (uint32_t vp = first; vp <= last; vp++)
+        frameTable[pageTable[vp].frame].pinned = false;
 }
 
 // Byte-by-byte, so an access that crosses a page boundary still works.
@@ -443,14 +505,13 @@ static void vm_page_in_range(uint32_t addr, uint32_t span) {
 static uint32_t vm_load(uint32_t vaddr, unsigned size) {
     uint32_t v = 0;
     for (unsigned i = 0; i < size; i++)
-        v |= (uint32_t)*vm_translate(vaddr + i) << (8 * i);
+        v |= (uint32_t)*vm_translate(vaddr + i, false) << (8 * i);
     return v;
 }
 
 static void vm_store(uint32_t vaddr, uint32_t v, unsigned size) {
     for (unsigned i = 0; i < size; i++)
-        *vm_translate(vaddr + i) = (uint8_t)(v >> (8 * i));
-    // TODO: mark the page(s) dirty (here or in vm_translate with a flag)
+        *vm_translate(vaddr + i, true) = (uint8_t)(v >> (8 * i));
 }
 
 // Carry out a decoded load/store as if the faulting instruction had run.
@@ -502,7 +563,7 @@ static void vm_execute(const fault_ctx_t *ctx, const mem_op_t *op) {
         a += op->size;
     }
 
-    // TODO: unpin the pages pinned by vm_page_in_range()
+    vm_unpin_range(op->addr, span);
 
     if (op->writeback)
         reg_write(ctx, op->rn, op->new_base);
@@ -518,10 +579,15 @@ void vm_fault_handler(uint32_t *hw, uint32_t *saved, uint32_t exc_return) {
     fault_ctx_t ctx = { .hw = hw, .saved = saved, .exc_return = exc_return };
     uint32_t cfsr = CFSR;
 
-    // 1. Classify: only data access faults with a valid address are ours
-    //    TODO: also check MMFAR is inside the virtual region, and that the
-    //          fault didn't come from an ISR (EXC_RETURN bit 3 == 0)
+    // 1. Classify. Ours: a data access fault with a valid address, inside
+    //    the virtual region, from thread mode. Anything else (instruction
+    //    fetch, stacking fault, stray pointer, access from an ISR) is a real
+    //    fault.
     if (!(cfsr & CFSR_DACCVIOL) || !(cfsr & CFSR_MMARVALID))
+        panic_handler();
+    if (MMFAR - VM_BASE >= VM_SIZE)   // unsigned: also catches MMFAR < VM_BASE
+        panic_handler();
+    if (!(exc_return & EXC_RETURN_MODE))
         panic_handler();
 
     // 2. Decode the faulting instruction
@@ -534,6 +600,92 @@ void vm_fault_handler(uint32_t *hw, uint32_t *saved, uint32_t exc_return) {
 
     // 8. Clear the MemManage status bits (write 1 to clear)
     CFSR = cfsr & CFSR_MMFSR_MASK;
+}
+
+// ---------------------------------------------------------------------------
+// Initialization
+// ---------------------------------------------------------------------------
+
+extern void vm_fault_entry(void);   // fault_entry.S
+
+// MAIR attribute indexes, matching the default memory map's types
+#define ATTR_CODE    0   // Normal, write-through   (MAIR 0xAA)
+#define ATTR_SRAM    1   // Normal, write-back      (MAIR 0xFF)
+#define ATTR_DEVICE  2   // Device-nGnRE            (MAIR 0x04)
+
+#define AP_RW_ANY    1u  // read-write, privileged and unprivileged
+
+static void mpu_region(uint32_t n, uint32_t base, uint32_t limit, uint32_t attr, bool xn) {
+    MPU_RNR  = n;
+    MPU_RBAR = (base & ~0x1Fu) | (AP_RW_ANY << 1) | (xn ? 1u : 0u);   // SH = 0
+    MPU_RLAR = (limit & ~0x1Fu) | (attr << 1) | 1u;                  // enable
+}
+
+// ARMv8-M has no "no access" permission, so the virtual region can't be
+// marked off-limits directly. Instead turn off the default memory map
+// (PRIVDEFENA = 0) and give every other part of it a region with its default
+// attributes. Any access to an address no region covers, which includes the
+// whole virtual region, then raises MemManage. The PPB (0xE0000000-0xE00FFFFF)
+// and vector table fetches are never checked by the MPU.
+//
+//   0  0x00000000-0x1FFFFFFF  Code: ROM, XIP flash/PSRAM   Normal WT
+//   1  0x20000000-0x3FFFFFFF  SRAM                         Normal WB
+//   2  0x40000000-0x5FFFFFFF  Peripherals                  Device, XN
+//      0x60000000-0x9FFFFFFF  (not covered: VM lives here)
+//   3  0xA0000000-0xDFFFFFFF  Device, incl. SIO            Device, XN
+//   4  0xE0000000-0xFFFFFFFF  System                       Device, XN
+#define MPU_REGIONS_USED 5
+
+static void mpu_setup(void) {
+    MPU_CTRL = 0;
+    __dsb();
+    __isb();
+
+    MPU_MAIR0 = (0xAAu << (8 * ATTR_CODE))
+              | (0xFFu << (8 * ATTR_SRAM))
+              | (0x04u << (8 * ATTR_DEVICE));
+    MPU_MAIR1 = 0;
+
+    mpu_region(0, 0x00000000u, 0x1FFFFFFFu, ATTR_CODE,   false);
+    mpu_region(1, 0x20000000u, 0x3FFFFFFFu, ATTR_SRAM,   false);
+    mpu_region(2, 0x40000000u, 0x5FFFFFFFu, ATTR_DEVICE, true);
+    mpu_region(3, 0xA0000000u, 0xDFFFFFFFu, ATTR_DEVICE, true);
+    mpu_region(4, 0xE0000000u, 0xFFFFFFFFu, ATTR_DEVICE, true);
+
+    // Disable any regions left over above ours
+    uint32_t dregion = (MPU_TYPE >> 8) & 0xFF;
+    for (uint32_t n = MPU_REGIONS_USED; n < dregion; n++) {
+        MPU_RNR  = n;
+        MPU_RLAR = 0;
+    }
+
+    SHCSR |= SHCSR_MEMFAULTENA;   // MemManage, not HardFault
+    MPU_CTRL = MPU_CTRL_ENABLE;   // PRIVDEFENA = 0, HFNMIENA = 0
+    __dsb();
+    __isb();
+}
+
+vm_err_t vm_init(sd_card_t *card) {
+    if ((MPU_TYPE >> 8 & 0xFF) < MPU_REGIONS_USED)
+        return VM_ERR_MPU_REGIONS;
+
+    // Someone else's MPU setup (e.g. the SDK's stack guards); ours would
+    // replace it. Calling vm_init again is fine: our handler is installed.
+    if ((MPU_CTRL & MPU_CTRL_ENABLE)
+        && exception_get_vtable_handler(MEMMANAGE_EXCEPTION) != vm_fault_entry)
+        return VM_ERR_MPU_IN_USE;
+
+    vm_err_t err = page_init(card);
+    if (err != VM_OK)
+        return err;
+
+    uint32_t irq = save_and_disable_interrupts();
+    exception_set_exclusive_handler(MEMMANAGE_EXCEPTION, vm_fault_entry);
+    mpu_setup();
+    restore_interrupts(irq);
+
+    vm_heap_init();
+    return VM_OK;
 }
 
 // Default: stop with interrupts off. Define your own panic_handler to override.

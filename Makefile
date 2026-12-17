@@ -2,16 +2,18 @@ PAGE_SIZE ?= 1024
 
 V_MEM ?= 16777216
 
+P_MEM ?= 65536# RAM for page frames (P_MEM / PAGE_SIZE frames)
+
 PICO_BUILD := build/pico# CMake (Pico SDK) build directory
 
 # Configure CMake on every lib/firmware build so the values above always reach
 # the Pico build (unchanged values recompile nothing)
-CMAKE_CONFIGURE := cmake -S . -B $(PICO_BUILD) -DPAGE_SIZE=$(PAGE_SIZE) -DV_MEM=$(V_MEM)
+CMAKE_CONFIGURE := cmake -S . -B $(PICO_BUILD) -DPAGE_SIZE=$(PAGE_SIZE) -DV_MEM=$(V_MEM) -DP_MEM=$(P_MEM)
 
 SRCS := $(wildcard src/*.c)
 
 # Flags shared by both builds
-COMMON_CFLAGS := -O2 -Wall -Wextra -Iinclude -DPAGE_SIZE=$(PAGE_SIZE) -DV_MEM=$(V_MEM)
+COMMON_CFLAGS := -O2 -Wall -Wextra -Iinclude -DPAGE_SIZE=$(PAGE_SIZE) -DV_MEM=$(V_MEM) -DP_MEM=$(P_MEM)
 
 # ---- ARM (target) build ----
 ARM_CROSS   ?= arm-none-eabi-

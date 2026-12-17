@@ -11,12 +11,13 @@ pico_sdk_init()
 
 set(PAGE_SIZE 4096 CACHE STRING "VM page size in bytes (multiple of 512)")
 set(V_MEM 16777216 CACHE STRING "Virtual memory size in bytes (multiple of PAGE_SIZE)")
+set(P_MEM 65536 CACHE STRING "RAM for page frames in bytes (multiple of PAGE_SIZE)")
 
 # VM library
-file(GLOB PICOVM_SRCS CONFIGURE_DEPENDS src/*.c)
-add_library(picovm STATIC ${PICOVM_SRCS})
+file(GLOB PICOVM_SRCS CONFIGURE_DEPENDS src/*.c src/*.cpp)
+add_library(picovm STATIC ${PICOVM_SRCS} src/arch/armv8m/fault_entry.S)
 target_include_directories(picovm PUBLIC include)
-target_compile_definitions(picovm PUBLIC PAGE_SIZE=${PAGE_SIZE} V_MEM=${V_MEM})
+target_compile_definitions(picovm PUBLIC PAGE_SIZE=${PAGE_SIZE} V_MEM=${V_MEM} P_MEM=${P_MEM})
 target_compile_options(picovm PRIVATE -Wall -Wextra)
 
 # SD card over SPI (Pico-only drivers)
@@ -26,7 +27,23 @@ target_link_libraries(sd PUBLIC pico_stdlib hardware_spi)
 target_compile_options(sd PRIVATE -Wall -Wextra)
 
 # The VM library uses the SD driver (and through it the Pico SDK)
-target_link_libraries(picovm PUBLIC sd)
+target_link_libraries(picovm PUBLIC sd hardware_exception hardware_sync)
+
+# C++ new/delete come from src/vm_new.cpp, not the SDK
+target_compile_definitions(picovm PUBLIC PICO_CXX_DISABLE_ALLOCATION_OVERRIDES=1)
+
+# picovm_redirect_malloc(file.c ...): make malloc/calloc/realloc/free in these
+# C files use the VM heap, without changing their source. Leaves every other
+# file (including the SDK's) on the normal heap.
+set(PICOVM_REDIRECT_HEADER ${CMAKE_CURRENT_SOURCE_DIR}/include/vm_malloc_redirect.h)
+function(picovm_redirect_malloc)
+    foreach(src ${ARGN})
+        if (src MATCHES "\\.c$")
+            set_property(SOURCE ${src} APPEND PROPERTY COMPILE_OPTIONS
+                         -include ${PICOVM_REDIRECT_HEADER})
+        endif()
+    endforeach()
+endfunction()
 
 # Firmware images: printf over USB serial, .uf2/.bin/.hex outputs
 function(picovm_firmware name)
@@ -36,11 +53,12 @@ function(picovm_firmware name)
 endfunction()
 
 add_executable(picovm_fw main.c)
-# Compiled into the executable, not the library: the SDK's weak isr_memmanage
-# would stop the linker pulling ours out of a static archive
-target_sources(picovm_fw PRIVATE src/arch/armv8m/fault_entry.S)
 target_link_libraries(picovm_fw picovm pico_stdlib)
 picovm_firmware(picovm_fw)
+
+add_executable(vector_test examples/vector_test.cpp)
+target_link_libraries(vector_test picovm pico_stdlib)
+picovm_firmware(vector_test)
 
 add_executable(sd_test examples/sd_test.c)
 target_link_libraries(sd_test sd pico_stdlib)

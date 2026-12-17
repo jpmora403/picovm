@@ -9,35 +9,63 @@
 #error "Please define amount of dedicated virtual memory using -DV_MEM=, in multiples of PAGE_SIZE"
 #endif
 
-#include "sd.h"
+#ifndef P_MEM
+#error "Please define amount of physical RAM for page frames using -DP_MEM=, in multiples of PAGE_SIZE"
+#endif
 
-extern const int PAGES; // Define as (card.block_count * BLOCK_SIZE) / PAGE_SIZE;
+#if (V_MEM % PAGE_SIZE) || (P_MEM % PAGE_SIZE)
+#error "V_MEM and P_MEM must be multiples of PAGE_SIZE"
+#endif
+
+#include "sd.h"
+#include "vm.h"   // VM_BASE, VM_SIZE
+
+#define PAGES    (V_MEM / PAGE_SIZE)  // Virtual pages
+#define NFRAMES  (P_MEM / PAGE_SIZE)  // Physical frames
+#define NO_FRAME 0xFFFFu              // pte_t.frame of a page that isn't resident
+
+#if NFRAMES < 2
+#error "P_MEM must hold at least 2 pages: one access can need 2 resident at once"
+#endif
+
+#if NFRAMES >= NO_FRAME
+#error "P_MEM / PAGE_SIZE must be less than 65535 (frame numbers are 16-bit)"
+#endif
 
 typedef struct pte { // Page table entry
-    uint8_t* frame; // NULL if not resident in memory
-    bool accessed;
-    bool dirty;
+    uint16_t frame; // Index into frames[] / frameTable[], NO_FRAME if not resident
 } pte_t;
 
 typedef struct fte { // Frame-table entry
-    uint8_t* vpage; // NULL if empty slot
-    bool empty;
+    uint32_t vpage; // Virtual page held in this frame (only if valid)
+    bool valid;     // Frame holds a page; false (zero-initialized) = free
     bool pinned;
     bool dirty;
     bool accessed;
 } fte_t;
 
-extern fte_t frameTable[]; // Define with size (DED_MEM / PAGE_SIZE)
+// Page frames: frames[i] holds the data, frameTable[i] describes it
+extern uint8_t frames[NFRAMES][PAGE_SIZE];
+extern fte_t frameTable[NFRAMES];
 
-extern pte_t pageTable[]; // Define with size (SD_BLOCK_SIZE * card.block_count) / PAGE_SIZE
+extern pte_t pageTable[PAGES];
 
-// Bit map, keeping track of pages that have been written to 
-extern uint8_t written[]; // Define with size PAGES/8
+// Bit map, keeping track of pages that have been written to the SD card:
+// bit (vp % 8) of written[vp / 8]. A page whose bit is clear is zero-filled
+// on page-in instead of read from the card.
+extern uint8_t written[(PAGES + 7) / 8];
 
-// Hands the library an SD card that sd_init() has already set up. Call once,
-// before any virtual memory access. The card must stay alive (e.g. static)
-// for as long as the VM is used. Returns 0 on success, -1 if the card is NULL,
-// not initialized, or smaller than V_MEM.
-int vm_init(sd_card_t *card);
+// Copy virtual page vp between the SD card and a frame (PAGE_SIZE bytes).
+// page_write also sets vp's bit in written[]. Both panic on an SD error.
+void page_read(uint32_t vp, uint8_t *frame);
+void page_write(uint32_t vp, const uint8_t *frame);
+
+// Pick a frame to evict and free it for reuse: skip pinned frames, write the
+// frame back with page_write() if dirty, and set the evicted page's
+// pageTable entry to NO_FRAME. Returns the freed frame's number.
+uint16_t find_swap(void);
+
+// Check the card and reset the page and frame tables; called by vm_init()
+vm_err_t page_init(sd_card_t *card);
 
 #endif // PAGE_H

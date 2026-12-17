@@ -1,12 +1,13 @@
 @ src/arch/armv8m/fault_entry.S
+@ MemManage entry stub, installed in the vector table by vm_init().
     .syntax unified
     .thumb
     .text
 
-    .global isr_memmanage
-    .type   isr_memmanage, %function
+    .global vm_fault_entry
+    .type   vm_fault_entry, %function
     .thumb_func
-isr_memmanage:
+vm_fault_entry:
     tst     lr, #4
     ite     eq
     mrseq   r0, msp

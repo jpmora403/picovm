@@ -11,6 +11,10 @@
 #include <stdint.h>
 #include "hardware/spi.h"
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 typedef struct {
     spi_inst_t *spi;   // spi0 or spi1
     uint sck;
@@ -43,5 +47,9 @@ void spi_dev_read(spi_dev_t *dev, uint8_t *dst, size_t len, uint8_t fill);
 
 // Clock nbytes of 0xFF with CS high (e.g. SD card power-up clocks).
 void spi_dev_idle_clocks(spi_dev_t *dev, size_t nbytes);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif
