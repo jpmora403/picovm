@@ -4,16 +4,14 @@
 #include <string.h>
 #include "hardware/timer.h"
 
-static sd_card_t *vm_card; // Backing store, set by page_init()
+static sd_card_t *vm_card;  // Backing store, set by page_init()
+static uint32_t swap_block; // Card block of virtual page 0 (start of the swap file)
 
-vm_err_t page_init(sd_card_t *card) {
-    if (card == NULL || !card->initialized)
-        return VM_ERR_CARD; // sd_init() not called, or it failed
+#define BLOCKS_PER_PAGE (PAGE_SIZE / SD_BLOCK_SIZE)
 
-    if (sd_capacity_bytes(card) < (uint64_t)V_MEM)
-        return VM_ERR_CARD_SIZE; // Card too small to back the virtual memory
-
+void page_init(sd_card_t *card, uint32_t first_block) {
     vm_card = card;
+    swap_block = first_block;
 
     // Nothing resident yet: every bucket empty (0 is a valid frame number, so
     // they need NO_FRAME explicitly). Frames start free (valid = false), but
@@ -22,9 +20,7 @@ vm_err_t page_init(sd_card_t *card) {
         ipt_bucket[i] = NO_FRAME;
     for (uint32_t i = 0; i < NFRAMES; i++)
         frameTable[i] = (fte_t){0};
-    memset(written, 0, sizeof written); // Card contents from before are ignored
-
-    return VM_OK;
+    memset(written, 0, sizeof written); // Swap contents from before are ignored
 }
 
 
@@ -50,10 +46,10 @@ static void page_unmap(uint16_t f) {
     *link = frameTable[f].next;
 }
 
-// Virtual page vp lives at byte vp * PAGE_SIZE on the card
+// Virtual page vp lives at byte vp * PAGE_SIZE of the swap file
 void page_read(uint32_t vp, uint8_t *frame) {
     uint64_t t0 = time_us_64();
-    if (sd_read(vm_card, (uint64_t)vp * PAGE_SIZE, frame, PAGE_SIZE) != SD_OK)
+    if (sd_read_blocks(vm_card, swap_block + vp * BLOCKS_PER_PAGE, frame, BLOCKS_PER_PAGE) != SD_OK)
         panic_handler();
     vm_stats.sd_read_us += time_us_64() - t0;
     vm_stats.page_reads++;
@@ -61,7 +57,7 @@ void page_read(uint32_t vp, uint8_t *frame) {
 
 void page_write(uint32_t vp, const uint8_t *frame) {
     uint64_t t0 = time_us_64();
-    if (sd_write(vm_card, (uint64_t)vp * PAGE_SIZE, frame, PAGE_SIZE) != SD_OK)
+    if (sd_write_blocks(vm_card, swap_block + vp * BLOCKS_PER_PAGE, frame, BLOCKS_PER_PAGE) != SD_OK)
         panic_handler();
     vm_stats.sd_write_us += time_us_64() - t0;
     vm_stats.writebacks++;

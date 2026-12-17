@@ -26,8 +26,14 @@ target_include_directories(sd PUBLIC drivers)
 target_link_libraries(sd PUBLIC pico_stdlib hardware_spi)
 target_compile_options(sd PRIVATE -Wall -Wextra)
 
+# FatFs (ChaN, third_party/fatfs) on the SD card; config in drivers/ffconf.h
+add_library(fatfs STATIC third_party/fatfs/ff.c third_party/fatfs/ffunicode.c
+            third_party/fatfs/ffsystem.c drivers/sd_diskio.c)
+target_include_directories(fatfs PUBLIC third_party/fatfs drivers)
+target_link_libraries(fatfs PUBLIC sd)
+
 # The VM library uses the SD driver (and through it the Pico SDK)
-target_link_libraries(picovm PUBLIC sd hardware_exception hardware_sync)
+target_link_libraries(picovm PUBLIC sd fatfs hardware_exception hardware_sync)
 
 # C++ new/delete come from src/vm_new.cpp, not the SDK
 target_compile_definitions(picovm PUBLIC PICO_CXX_DISABLE_ALLOCATION_OVERRIDES=1)
@@ -63,6 +69,18 @@ picovm_firmware(vector_test)
 add_executable(gb_test examples/gb_test.cpp)
 target_link_libraries(gb_test picovm pico_stdlib hardware_watchdog hardware_exception)
 picovm_firmware(gb_test)
+
+add_executable(fs_test examples/fs_test.c)
+target_link_libraries(fs_test fatfs pico_stdlib)
+picovm_firmware(fs_test)
+
+add_executable(vm_fs_test examples/vm_fs_test.cpp)
+target_link_libraries(vm_fs_test picovm pico_stdlib hardware_watchdog hardware_exception)
+picovm_firmware(vm_fs_test)
+
+add_executable(fp_test examples/fp_test.cpp)
+target_link_libraries(fp_test picovm pico_stdlib hardware_watchdog hardware_exception)
+picovm_firmware(fp_test)
 
 add_executable(sd_test examples/sd_test.c)
 target_link_libraries(sd_test sd pico_stdlib)

@@ -164,6 +164,24 @@ SRAM at 1 GB: the library uses about 383 KB (256 KB of frames, 95 KB of heap
 bitmaps, 32 KB of `written` bits, the 256-byte page table). With the test's own
 36 KB of arrays, the firmware's static RAM is 434 KB out of 512 KB.
 
+## Swap file, FP loads/stores (2026-12-17)
+
+Pages now live in `/picovm.swp` on the card's FAT32 filesystem instead of at
+block 0 of the raw card. Paging addresses the file's blocks directly, so the
+fault path is unchanged: `vector_test` 7.1–7.5 s fill / 2.5–2.6 s verify, and
+`gb_test` 44 s at 1 GB, both within the usual SD variation. `vm_init` takes
+about 30 ms when the swap file already exists.
+
+Floating-point loads/stores (`VLDR`/`VSTR`/`VLDM`/`VSTM`) cost more to emulate:
+3.65 µs per fault in `fp_test` against about 3.1 µs for integer ones, because
+the entry stub saves and restores the FP registers around the handler. Only
+FP faults pay this. The check that tells them apart costs a few cycles on
+every fault.
+
+FatFs with buffers in virtual memory (`vm_fs_test`): 1 MB written in 6.3 s and
+read in 5.7 s, against 1.9 s / 1.75 s with SRAM buffers (`fs_test`). The data
+goes through a 2 KB SRAM buffer, one fault per word.
+
 ## What would help next
 
 Using the 4 KB numbers:

@@ -11,6 +11,10 @@ fault, and the handler decodes the faulting load/store, pages the data in from
 the card if needed, performs the access on the page's copy in SRAM, and
 resumes after the instruction.
 
+Pages live in a swap file, `/picovm.swp`, on the card's FAT32 or exFAT
+filesystem (ChaN's FatFs), so the rest of the card stays usable for ordinary
+files.
+
 ## Hardware
 
 - Raspberry Pi Pico 2 / Pico 2 W (RP2350). It doesn't work on the RP2040
@@ -36,16 +40,36 @@ resumes after the instruction.
 static sd_card_t card;                       // must outlive the VM
 sd_config_t cfg = SD_CONFIG_DEFAULT;
 if (sd_init(&card, &cfg) != SD_OK) ...
-if (vm_init(&card) != VM_OK) ...             // installs the fault handler, enables the MPU
+if (vm_init(&card) != VM_OK) ...             // mounts the card, opens the swap file,
+                                             // installs the fault handler, enables the MPU
 
 volatile uint32_t *mem = (volatile uint32_t *)VM_BASE;
 mem[1000] = 42;                              // faults, gets paged in, works
 ```
 
-`vm_init` returns `VM_OK`, `VM_ERR_CARD` (card NULL or not initialized),
-`VM_ERR_CARD_SIZE` (card smaller than `VM_SIZE`), `VM_ERR_MPU_IN_USE` (MPU
-already enabled by someone else, e.g. the SDK's stack guards) or
-`VM_ERR_MPU_REGIONS`.
+`vm_init` returns `VM_OK` or one of these errors (`vm_strerror()` gives the text):
+
+| Error | Meaning |
+|---|---|
+| `VM_ERR_CARD` | card NULL or not initialized |
+| `VM_ERR_NO_FS` | no FAT32/exFAT filesystem on the card: format it (PC, or `fs_test`) |
+| `VM_ERR_FS` | card or filesystem error while setting up the swap file |
+| `VM_ERR_SWAP` | not enough contiguous free space for a `VM_SIZE` swap file |
+| `VM_ERR_MPU_IN_USE` | MPU already enabled by someone else, e.g. the SDK's stack guards |
+| `VM_ERR_MPU_REGIONS` | MPU has too few regions |
+
+### Swap file
+
+`vm_init` looks for `/picovm.swp` (change with `-DVM_SWAP_FILE=...`). If it is
+`VM_SIZE` bytes and in one piece, it's used as is, with no writes. Otherwise
+it's emptied and reallocated contiguously with `f_expand`, which only marks
+clusters as used in the FAT. Even 1 GB takes well under a second.
+Changing `V_MEM` resizes it at the next start.
+
+Once the file exists, FatFs is out of the paging path: `vm_init` notes the
+card block where the file starts, and page `n` is read and written directly at
+that block + `n × PAGE_SIZE / 512`. FatFs never allocates those clusters to
+anything else, so files and the VM share the card safely.
 
 ### Heap
 
@@ -109,12 +133,44 @@ print a breakdown.
   becomes a HardFault.
 - **Thread mode only:** the handler rejects faults from interrupt handlers.
 - **One core:** only the core that called `vm_init` (the MPU is per core).
-- **The SD card belongs to the VM** after `vm_init`: don't use it, or its SPI
-  bus, yourself.
+- **Don't touch the swap file** while the VM runs (delete, move, resize), and
+  don't write card blocks directly. Files through FatFs are fine.
 - **Not persistent:** each `vm_init` starts with an empty address space.
+- **Emulated:** all integer loads/stores (`LDR`/`STR` in every size and
+  addressing mode, `LDRD`/`STRD`, `LDM`/`STM`), floating-point loads/stores
+  (`VLDR`/`VSTR`/`VLDM`/`VSTM`, single and double), including inside IT blocks.
+  `LDRT`/`STRT` are emulated as ordinary accesses.
 - **Not emulated:** exclusive and atomic loads/stores (`LDREX`/`STREX`,
-  `LDA`/`STL`), loads into PC or SP, and VM accesses inside an IT block cause a
-  panic. `LDRT`/`STRT` are emulated as ordinary accesses.
+  `LDA`/`STL`) and loads into PC or SP cause a panic.
+
+### Files (FatFs)
+
+The `fatfs` CMake library is ChaN's FatFs R0.15 on the SD card, with long
+file names, exFAT, `f_mkfs`, `f_expand`, fast seek and `f_printf`/`f_gets`
+enabled (`drivers/ffconf.h`). `picovm` links it.
+
+With the VM, `vm_init` has already mounted the card unless you did, so just
+use the API:
+
+```c
+FIL f;
+f_open(&f, "/log.txt", FA_WRITE | FA_OPEN_APPEND);
+f_printf(&f, "hello\n");
+f_close(&f);
+```
+
+Without the VM:
+
+```c
+static FATFS fs;
+sd_diskio_attach(&card);        // after sd_init
+f_mount(&fs, "", 1);            // then f_open, f_read, f_write, f_mkdir, ...
+```
+
+Buffers, `FIL` and `FATFS` objects may be in virtual memory. The disk layer
+copies data for VM addresses through a 2 KB SRAM buffer, because a page fault
+in the middle of a card transfer would start the VM's own card command inside
+FatFs's. Big transfers to VM buffers are therefore slower than to SRAM.
 
 ### Panics
 
@@ -122,8 +178,9 @@ On anything it can't handle, the library calls `panic_handler()`. The default
 disables interrupts and loops forever, which also kills USB serial, so the
 board then needs BOOTSEL held while replugging before it can be flashed again.
 Define your own `panic_handler` (it must not return) to do better.
-`vector_test.cpp` has one that saves the details in watchdog scratch registers
-and reboots.
+`examples/test_util.h` has one that saves the details in watchdog scratch
+registers and reboots. Several panic sites share one call, so the address it
+reports can name the wrong line.
 
 ## Configuration
 
@@ -133,7 +190,7 @@ passes them to CMake on every build.
 | Variable | Default | Meaning |
 |---|---|---|
 | `PAGE_SIZE` | 4096 | Page size in bytes, a multiple of 512 |
-| `V_MEM` | 16777216 (16 MB) | Size of the virtual range, a multiple of `PAGE_SIZE`, at most 1073741824 (1 GB); the card must be at least this big |
+| `V_MEM` | 16777216 (16 MB) | Size of the virtual range and the swap file, a multiple of `PAGE_SIZE`, at most 1073741824 (1 GB); the card needs this much contiguous free space |
 | `P_MEM` | 262144 (256 KB) | SRAM for page frames (`P_MEM / PAGE_SIZE` frames, at least 2) |
 
 SRAM used by the library at the defaults: 256 KB of frames, 33 KB of heap
@@ -166,7 +223,20 @@ Firmware images:
   It allocates the whole range, writes and checks one word per megabyte and the
   last word, makes and frees 6000 small objects, and allocates the largest
   single block. About 45 s. Build with `make flash FW=gb_test V_MEM=1073741824`.
-- `sd_test` (`examples/sd_test.c`): SD card smoke test, without the VM.
+- `fs_test` (`examples/fs_test.c`): FatFs on the card, without the VM. Mounts
+  it, lists the root, then writes, reads, seeks, expands, renames and deletes
+  files in a scratch folder, and leaves `/picovm.txt`. On a card with no
+  filesystem it offers to format it (FAT32 up to 32 GB, exFAT above), only
+  after you type `F`.
+- `vm_fs_test` (`examples/vm_fs_test.cpp`): the VM and files together. Writes
+  a 1 MB file from a buffer in virtual memory and reads it back into another,
+  with the `FIL` in virtual memory too, while the VM pages heavily.
+- `fp_test` (`examples/fp_test.cpp`): floating-point loads/stores in virtual
+  memory. All 32 S registers through `VLDM`/`VSTM`, `VLDR`/`VSTR` single and
+  double, and `float`/`double` arrays bigger than the page frames.
+- `sd_test` (`examples/sd_test.c`): SD card smoke test, without the VM. Its
+  optional write test (press `w`) overwrites a few blocks in the middle of the
+  card and then restores them.
 - `picovm_fw` (`main.c`): minimal scratch program (the default `FW`).
 
 `make flash` relies on the firmware's USB serial being alive to reboot it
@@ -179,12 +249,15 @@ plugging it in, then flash again.
 include/vm.h                  public API
 include/vm_malloc_redirect.h  force-included by picovm_redirect_malloc()
 include/page.h                internal: frame table, inverted page table
+include/swap.h                internal: swap file
 src/vm.c                      fault handler, instruction decoder, emulation, MPU setup, vm_init
 src/page.c                    frame table, inverted page table, SD page I/O, eviction (clock), discard
+src/swap.c                    swap file: find or create it contiguous on the card's filesystem
 src/vm_heap.c                 VM heap allocator
 src/vm_new.cpp                C++ operator new/delete
-src/arch/armv8m/fault_entry.S MemManage entry stub
-drivers/                      SD card and SPI drivers
+src/arch/armv8m/fault_entry.S MemManage entry stub (saves FP registers for VLDR/VSTR/...)
+drivers/                      SD card and SPI drivers; sd_diskio.c connects FatFs to the card, ffconf.h configures it
+third_party/fatfs/            ChaN's FatFs R0.15, unmodified (1-clause BSD-style license)
 examples/                     test firmware (test_util.h: shared start-up, crash report, counters)
 docs/performance.md           measurements and tuning
 ```

@@ -146,7 +146,7 @@ static void test_start(const char *name, sd_card_t *card) {
     stdio_flush();
     vm_err_t verr = vm_init(card);
     if (verr != VM_OK) {
-        printf("vm_init failed: %d\n", (int)verr);
+        printf("vm_init failed: %s\n", vm_strerror(verr));
         halt();
     }
     printf("VM ready: %lu KB at 0x%08lx\n",

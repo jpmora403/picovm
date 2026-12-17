@@ -94,6 +94,6 @@ void page_discard(uint32_t first, uint32_t count);
 extern vm_stats_t vm_stats;
 
 // Check the card and reset the page and frame tables; called by vm_init()
-vm_err_t page_init(sd_card_t *card);
+void page_init(sd_card_t *card, uint32_t first_block);
 
 #endif // PAGE_H

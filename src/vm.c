@@ -3,6 +3,7 @@
 #include <string.h>
 #include "vm.h"
 #include "page.h"
+#include "swap.h"
 #include "hardware/exception.h"
 #include "hardware/sync.h"
 #include "hardware/timer.h"
@@ -37,6 +38,8 @@ typedef struct {
     uint32_t *hw;          // hardware-stacked frame
     uint32_t *saved;       // stub-pushed r3-r11, EXC_RETURN
     uint32_t  exc_return;
+    uint32_t *fpsave;      // FP load/store only: stub-saved FP registers
+                           // (s16-s31 with an extended frame, else s0-s31)
 } fault_ctx_t;
 
 // One decoded load/store. Every decoder fills this in; vm_execute() carries
@@ -55,10 +58,13 @@ typedef struct {
     bool     writeback;  // write new_base to rn after the transfer
     uint8_t  rn;         // base register
     uint32_t new_base;
+    bool     fp;         // VLDR/VSTR/VLDM/VSTM: transfer fp_count words to or
+    uint8_t  fp_first;   // from s[fp_first], s[fp_first + 1], ... (a double
+    uint8_t  fp_count;   // register Dn is s[2n] at the lower address, s[2n+1])
 } mem_op_t;
 
 /*
- * vm_fault_handler(uint32_t *hw, uint32_t *saved, uint32_t exc_return)
+ * vm_fault_handler(uint32_t *hw, uint32_t *saved, uint32_t exc_return, uint32_t *fpsave)
  *
  * Stack layout at entry (stack grows DOWN; higher addresses at top).
  *
@@ -157,6 +163,14 @@ static void reg_write(const fault_ctx_t *ctx, unsigned n, uint32_t value) {
 // Base for PC-relative (literal) addressing: Align(PC, 4)
 static uint32_t pc_base(const fault_ctx_t *ctx) {
     return reg_read(ctx, 15) & ~3u;
+}
+
+// Floating-point register Sn (n < 32), in its saved copy: the stub restores
+// it from there on return (see fault_entry.S)
+static uint32_t *fp_reg(const fault_ctx_t *ctx, unsigned n) {
+    if (!(ctx->exc_return & EXC_RETURN_FTYPE))      // extended frame
+        return n < 16 ? &ctx->hw[8 + n] : &ctx->fpsave[n - 16];
+    return &ctx->fpsave[n];
 }
 
 // ---------------------------------------------------------------------------
@@ -405,11 +419,55 @@ static bool decode_32_single(uint16_t hw1, uint16_t hw2, const fault_ctx_t *ctx,
     return true;
 }
 
+// Floating-point loads/stores (FPv5: single and double precision):
+//   hw1: 1110 110 P U D W L Rn:4
+//   hw2: Vd:4 101 sz imm8:8          sz: 0 = single (Sd = Vd:D), 1 = double (Dd = D:Vd)
+//   P=1 W=0: VLDR/VSTR, address Rn +/- imm8*4 (Rn = PC: Align(PC, 4))
+//   P=0 U=1: VLDM/VSTM increment after, W = writeback
+//   P=1 U=0 W=1: VLDM/VSTM decrement before, with writeback (VPUSH/VPOP)
+//   imm8 = number of words for the multiple forms.
+static bool decode_32_fp(uint16_t hw1, uint16_t hw2, const fault_ctx_t *ctx, mem_op_t *op) {
+    bool     p    = (hw1 >> 8) & 1;
+    bool     u    = (hw1 >> 7) & 1;
+    unsigned d    = (hw1 >> 6) & 1;
+    bool     w    = (hw1 >> 5) & 1;
+    bool     load = (hw1 >> 4) & 1;
+    unsigned rn   = hw1 & 0xF;
+    unsigned vd   = (hw2 >> 12) & 0xF;
+    bool     dbl  = (hw2 >> 8) & 1;
+    uint32_t imm8 = hw2 & 0xFF;
+
+    op->fp       = true;
+    op->load     = load;
+    op->size     = 4;
+    op->fp_first = dbl ? 2 * (d << 4 | vd) : (vd << 1 | d);
+
+    if (p && !w) {                                   // VLDR / VSTR
+        uint32_t base = (rn == 15) ? pc_base(ctx) : reg_read(ctx, rn);
+        op->addr     = u ? base + imm8 * 4 : base - imm8 * 4;
+        op->fp_count = dbl ? 2 : 1;
+    } else if ((!p && u) || (p && !u && w)) {        // VLDM / VSTM
+        if (rn == 15)
+            return false;
+        uint32_t base  = reg_read(ctx, rn);
+        op->fp_count  = dbl ? (imm8 & ~1u) : imm8;   // odd imm8 with D regs: FLDMX/FSTMX
+        op->addr      = u ? base : base - imm8 * 4;
+        op->writeback = w;
+        op->rn        = rn;
+        op->new_base  = u ? base + imm8 * 4 : base - imm8 * 4;
+    } else {
+        return false;                                // VMOV to/from two core registers, or undefined
+    }
+    return op->fp_count != 0 && op->fp_first + op->fp_count <= 32;
+}
+
 // 32-bit loads and stores
 static bool decode_32bit(uint16_t hw1, uint16_t hw2, const fault_ctx_t *ctx, mem_op_t *op) {
     if ((hw1 & 0xFE40) == 0xE800) return decode_32_multiple(hw1, hw2, ctx, op);  // 1110 100x x0xx
     if ((hw1 & 0xFE40) == 0xE840) return decode_32_dual(hw1, hw2, ctx, op);      // 1110 100x x1xx
     if ((hw1 & 0xFE00) == 0xF800) return decode_32_single(hw1, hw2, ctx, op);    // 1111 100x xxxx
+    if ((hw1 & 0xFE00) == 0xEC00 && ((hw2 >> 9) & 7) == 5)                       // 1110 110x, coprocessor 10/11
+        return ctx->fpsave ? decode_32_fp(hw1, hw2, ctx, op) : false;
     return false;
 }
 
@@ -516,8 +574,40 @@ static void vm_store(uint32_t vaddr, uint32_t v, unsigned size) {
         *vm_translate(vaddr + i, true) = (uint8_t)(v >> (8 * i));
 }
 
+// IT block state, from xPSR: IT[7:2] in bits 15:10, IT[1:0] in bits 26:25.
+// The same bits hold ICI (an interrupted LDM/STM) when IT[3:0] is 0.
+static uint32_t it_state(uint32_t xpsr) {
+    return ((xpsr >> 10) & 0x3F) << 2 | ((xpsr >> 25) & 3);
+}
+
+// Is the faulting instruction resumable by emulation? Not if xPSR holds ICI
+// state (a partly done LDM/STM: we'd redo it from the start, and the bits
+// would be wrong afterwards).
+static bool ici_pending(const fault_ctx_t *ctx) {
+    uint32_t it = it_state(ctx->hw[7]);
+    return it != 0 && (it & 0xF) == 0;
+}
+
+// Resume after the emulated instruction. Inside an IT block, also advance
+// the IT state as the core would (ITAdvance). The instruction's condition
+// passed: one that fails doesn't access memory, so it can't fault.
+static void advance_pc(const fault_ctx_t *ctx, unsigned len) {
+    ctx->hw[6] += len;
+    uint32_t it = it_state(ctx->hw[7]);
+    if (it == 0)
+        return;
+    it = (it & 7) == 0 ? 0 : (it & 0xE0) | ((it << 1) & 0x1F);
+    ctx->hw[7] = (ctx->hw[7] & ~XPSR_IT_MASK) | ((it >> 2) & 0x3F) << 10 | (it & 3) << 25;
+}
+
 // Carry out a decoded load/store as if the faulting instruction had run.
+static void vm_execute_fp(const fault_ctx_t *ctx, const mem_op_t *op);
+
 static void vm_execute(const fault_ctx_t *ctx, const mem_op_t *op) {
+    if (op->fp) {
+        vm_execute_fp(ctx, op);
+        return;
+    }
     // Registers in transfer order (one per op->size bytes, increasing address)
     uint8_t  regs[16];
     unsigned count = 0;
@@ -531,15 +621,15 @@ static void vm_execute(const fault_ctx_t *ctx, const mem_op_t *op) {
     }
     uint32_t span = op->size * count;
 
-    // Not supported (yet): loading PC or SP, writing back SP, or any op
-    // inside an IT block (its condition would have to be evaluated here).
+    // Not supported: loading PC or SP, writing back SP, resuming an
+    // interrupted LDM/STM (ICI).
     bool loads_pc_or_sp = false;
     for (unsigned i = 0; i < count; i++)
         if (regs[i] == 13 || regs[i] == 15)
             loads_pc_or_sp = op->load;
     if (count == 0 || loads_pc_or_sp
         || (op->writeback && op->rn == 13)
-        || (ctx->hw[7] & XPSR_IT_MASK))
+        || ici_pending(ctx))
         panic_handler();
 
     // The faulting address must fall inside what we decoded
@@ -570,7 +660,32 @@ static void vm_execute(const fault_ctx_t *ctx, const mem_op_t *op) {
     if (op->writeback)
         reg_write(ctx, op->rn, op->new_base);
 
-    ctx->hw[6] += op->len;   // resume after the emulated instruction
+    advance_pc(ctx, op->len);
+}
+
+// VLDR/VSTR/VLDM/VSTM: consecutive S registers, one word each
+static void vm_execute_fp(const fault_ctx_t *ctx, const mem_op_t *op) {
+    uint32_t span = 4u * op->fp_count;
+    if ((op->writeback && op->rn == 13) || ici_pending(ctx))
+        panic_handler();
+    uint32_t mmfar = MMFAR;
+    if (mmfar - op->addr >= span)
+        panic_handler();
+
+    vm_page_in_range(op->addr, span);
+    uint32_t a = op->addr;
+    for (unsigned i = 0; i < op->fp_count; i++, a += 4) {
+        uint32_t *r = fp_reg(ctx, op->fp_first + i);
+        if (op->load)
+            *r = vm_load(a, 4);
+        else
+            vm_store(a, *r, 4);
+    }
+    vm_unpin_range(op->addr, span);
+
+    if (op->writeback)
+        reg_write(ctx, op->rn, op->new_base);
+    advance_pc(ctx, op->len);
 }
 
 // ---------------------------------------------------------------------------
@@ -579,9 +694,9 @@ static void vm_execute(const fault_ctx_t *ctx, const mem_op_t *op) {
 
 vm_stats_t vm_stats;
 
-void vm_fault_handler(uint32_t *hw, uint32_t *saved, uint32_t exc_return) {
+void vm_fault_handler(uint32_t *hw, uint32_t *saved, uint32_t exc_return, uint32_t *fpsave) {
     uint64_t t0 = time_us_64();
-    fault_ctx_t ctx = { .hw = hw, .saved = saved, .exc_return = exc_return };
+    fault_ctx_t ctx = { .hw = hw, .saved = saved, .exc_return = exc_return, .fpsave = fpsave };
     uint32_t cfsr = CFSR;
 
     // 1. Classify. Ours: a data access fault with a valid address, inside
@@ -697,9 +812,14 @@ vm_err_t vm_init(sd_card_t *card) {
         && exception_get_vtable_handler(MEMMANAGE_EXCEPTION) != vm_fault_entry)
         return VM_ERR_MPU_IN_USE;
 
-    vm_err_t err = page_init(card);
+    if (card == NULL || !card->initialized)
+        return VM_ERR_CARD;             // sd_init() not called, or it failed
+
+    uint32_t first_block;
+    vm_err_t err = swap_open(card, &first_block);
     if (err != VM_OK)
         return err;
+    page_init(card, first_block);
 
     uint32_t irq = save_and_disable_interrupts();
     exception_set_exclusive_handler(MEMMANAGE_EXCEPTION, vm_fault_entry);
@@ -709,6 +829,19 @@ vm_err_t vm_init(sd_card_t *card) {
     vm_heap_init();
     vm_stats_reset();
     return VM_OK;
+}
+
+const char *vm_strerror(vm_err_t err) {
+    switch (err) {
+    case VM_OK:              return "OK";
+    case VM_ERR_CARD:        return "SD card not initialized";
+    case VM_ERR_NO_FS:       return "no FAT32/exFAT filesystem on the card";
+    case VM_ERR_FS:          return "filesystem error setting up the swap file";
+    case VM_ERR_SWAP:        return "not enough contiguous free space for the swap file";
+    case VM_ERR_MPU_IN_USE:  return "MPU already in use";
+    case VM_ERR_MPU_REGIONS: return "MPU has too few regions";
+    }
+    return "unknown error";
 }
 
 // Default: stop with interrupts off. Define your own panic_handler to override.

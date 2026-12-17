@@ -19,10 +19,16 @@ extern "C" {
 //     volatile uint32_t *mem = (volatile uint32_t *)VM_BASE;
 //     mem[1000] = 42;
 //
+// Pages are kept in a swap file, /picovm.swp, on the card's FAT32 or exFAT
+// filesystem; vm_init creates it (VM_SIZE bytes, in one piece) or reuses it.
+// The rest of the card stays usable through FatFs (ff.h): vm_init mounts the
+// card if you haven't, so f_open etc. work right away.
+//
 // Limits:
 //   - Only the core that called vm_init() can use it (the MPU is per core).
 //   - Use it from thread mode only, not from interrupt handlers.
-//   - Don't use the SD card yourself afterwards: the VM owns it.
+//   - Don't delete, move or resize the swap file while the VM is in use, and
+//     don't write the card's blocks yourself (FatFs is fine).
 //   - Contents don't persist across vm_init() calls.
 #define VM_BASE 0x60000000u
 #define VM_SIZE ((uint32_t)V_MEM)
@@ -30,10 +36,15 @@ extern "C" {
 typedef enum {
     VM_OK = 0,
     VM_ERR_CARD,         // card is NULL, or sd_init() wasn't called or failed
-    VM_ERR_CARD_SIZE,    // card smaller than VM_SIZE
+    VM_ERR_NO_FS,        // card has no FAT32/exFAT filesystem (format it)
+    VM_ERR_FS,           // filesystem or card error while setting up the swap file
+    VM_ERR_SWAP,         // no free space for a contiguous VM_SIZE swap file
     VM_ERR_MPU_IN_USE,   // MPU already enabled (e.g. PICO_USE_STACK_GUARDS)
     VM_ERR_MPU_REGIONS,  // MPU has too few regions
 } vm_err_t;
+
+// Text for an error code
+const char *vm_strerror(vm_err_t err);
 
 // Set up virtual memory backed by an SD card that sd_init() has already set
 // up. The card must stay alive (e.g. static) for as long as the VM is used.
@@ -82,7 +93,7 @@ void vm_stats_reset(void);
 __attribute__((noreturn)) void panic_handler(void);
 
 // Internal: called from vm_fault_entry (fault_entry.S)
-void vm_fault_handler(uint32_t *hw, uint32_t *saved, uint32_t exc_return);
+void vm_fault_handler(uint32_t *hw, uint32_t *saved, uint32_t exc_return, uint32_t *fpsave);
 
 // Internal: reset the heap; called at the end of vm_init()
 void vm_heap_init(void);
