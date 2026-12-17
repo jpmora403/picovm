@@ -25,10 +25,12 @@ Every run passed verification.
 | 3 | 1 KB | 256 KB (256) | 14.4 s | 5.4 s |
 | 4 | 4 KB | 256 KB (64) | 7.4 s | 2.4 s |
 | 5 | 8 KB | 256 KB (32) | 5.8 s | 2.2 s |
+| 6 | 4 KB | 256 KB (64) | 7.8 s | 2.5 s |
 
-Runs 3 to 5 had the counters (`vm_stats_t`); runs 2 and 3 used the same
-settings, which shows the run-to-run variation. The defaults are now
-`PAGE_SIZE=4096` and `P_MEM=262144` (run 4).
+Runs 3 to 6 had the counters (`vm_stats_t`); runs 2 and 3 used the same
+settings, which shows the run-to-run variation. Run 6 is run 4's settings
+with the inverted page table (2026-12-17; see below). The defaults are
+`PAGE_SIZE=4096` and `P_MEM=262144`.
 
 ## Where the time goes
 
@@ -90,6 +92,23 @@ touches more than 32 scattered places, like a hash table, a tree or several
 arrays at once, would evict an 8 KB page (about 7 ms to read back) on nearly
 every new spot. This test streams through memory, which favours big pages most,
 so 4 KB is the safer default. Use `PAGE_SIZE=8192` for streaming workloads.
+
+## Inverted page table (run 6)
+
+The flat `pageTable[]` (2 bytes per virtual page: 8 KB at 16 MB, 512 KB at
+1 GB) was replaced by an inverted page table: a hash from page number to a
+chain of frames. It takes 256 bytes at the defaults, whatever `V_MEM` is.
+
+| | Flat (run 4) | Inverted (run 6) |
+|---|---|---|
+| Fill / verify | 7.42 s / 2.39 s | 7.76 s / 2.49 s |
+| Emulation per fault, fill / verify | 2.62 / 2.94 µs | 3.07 / 3.25 µs |
+| Page reads, zero fills, evictions, write-backs | | identical |
+
+The identical counters show the paging decisions didn't change. The extra
+~0.4 µs per fault (about 60 cycles) is the lookups: a word access does about 6
+of them, 4 of which come from `vm_load`/`vm_store` looking up the page once per
+byte. Item 1 below removes most of them.
 
 ## What would help next
 

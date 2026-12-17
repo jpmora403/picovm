@@ -125,7 +125,8 @@ passes them to CMake on every build.
 | `P_MEM` | 262144 (256 KB) | SRAM for page frames (`P_MEM / PAGE_SIZE` frames, at least 2) |
 
 SRAM used by the library at the defaults: 256 KB of frames, a 64 KB heap
-bitmap, and an 8 KB page table. `docs/performance.md` explains how these were
+bitmap, and a 256-byte inverted page table (its size depends on the number of
+frames, not on `V_MEM`). `docs/performance.md` explains how these were
 chosen.
 
 ## Building and running

@@ -447,7 +447,7 @@ static uint8_t *vm_translate(uint32_t vaddr, bool write) {
     if (vpage >= PAGES)
         panic_handler();                     // outside the virtual region
 
-    uint16_t f = pageTable[vpage].frame;
+    uint16_t f = page_lookup(vpage);
     if (f == NO_FRAME)
         panic_handler();                     // vm_page_in_range() missed it
 
@@ -468,7 +468,7 @@ static void vm_page_in_range(uint32_t addr, uint32_t span) {
         panic_handler();               // access not entirely in the virtual region
 
     for (uint32_t vp = first; vp <= last; vp++) {
-        uint16_t f = pageTable[vp].frame;
+        uint16_t f = page_lookup(vp);
 
         if (f == NO_FRAME) {
             // Find an empty frame, or evict one
@@ -485,8 +485,7 @@ static void vm_page_in_range(uint32_t addr, uint32_t span) {
                 vm_stats.zero_fills++;
             }
 
-            pageTable[vp].frame = f;
-            frameTable[f] = (fte_t){ .vpage = vp, .valid = true };   // clean
+            page_map(vp, f);           // clean, not accessed
         }
 
         frameTable[f].pinned = true;   // resident or just loaded: pin either way
@@ -494,13 +493,13 @@ static void vm_page_in_range(uint32_t addr, uint32_t span) {
 }
 
 // Release the pins taken by vm_page_in_range() for the same range. The pages
-// are still resident, so the page table still points at their frames.
+// are still resident, so page_lookup() still finds their frames.
 static void vm_unpin_range(uint32_t addr, uint32_t span) {
     uint32_t first = (addr - VM_BASE) / PAGE_SIZE;
     uint32_t last  = (addr + span - 1 - VM_BASE) / PAGE_SIZE;
 
     for (uint32_t vp = first; vp <= last; vp++)
-        frameTable[pageTable[vp].frame].pinned = false;
+        frameTable[page_lookup(vp)].pinned = false;
 }
 
 // Byte-by-byte, so an access that crosses a page boundary still works.

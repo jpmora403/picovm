@@ -15,11 +15,11 @@ vm_err_t page_init(sd_card_t *card) {
 
     vm_card = card;
 
-    // Nothing resident yet: 0 is a valid frame number, so mark every page
-    // explicitly. Frames start free (valid = false), but clear them too in
-    // case page_init is called again
-    for (uint32_t i = 0; i < PAGES; i++)
-        pageTable[i].frame = NO_FRAME;
+    // Nothing resident yet: every bucket empty (0 is a valid frame number, so
+    // they need NO_FRAME explicitly). Frames start free (valid = false), but
+    // clear them too in case page_init is called again
+    for (uint32_t i = 0; i < IPT_BUCKETS; i++)
+        ipt_bucket[i] = NO_FRAME;
     for (uint32_t i = 0; i < NFRAMES; i++)
         frameTable[i] = (fte_t){0};
     memset(written, 0, sizeof written); // Card contents from before are ignored
@@ -30,8 +30,25 @@ vm_err_t page_init(sd_card_t *card) {
 
 uint8_t frames[NFRAMES][PAGE_SIZE] __attribute__((aligned(4)));
 fte_t frameTable[NFRAMES];
-pte_t pageTable[PAGES];
+uint16_t ipt_bucket[IPT_BUCKETS];
 uint8_t written[(PAGES + 7) / 8];
+
+void page_map(uint32_t vp, uint16_t f) {
+    uint32_t b = ipt_hash(vp);
+    frameTable[f] = (fte_t){ .vpage = vp, .next = ipt_bucket[b], .valid = true };
+    ipt_bucket[b] = f;                 // insert at the head of the chain
+}
+
+// Remove frame f (which must be mapped) from its bucket's chain
+static void page_unmap(uint16_t f) {
+    uint16_t *link = &ipt_bucket[ipt_hash(frameTable[f].vpage)];
+    while (*link != f) {
+        if (*link == NO_FRAME)
+            panic_handler();           // not in its chain: tables corrupted
+        link = &frameTable[*link].next;
+    }
+    *link = frameTable[f].next;
+}
 
 // Virtual page vp lives at byte vp * PAGE_SIZE on the card
 void page_read(uint32_t vp, uint8_t *frame) {
@@ -73,7 +90,7 @@ uint16_t find_swap(void) {
         page_write(fte->vpage, frames[victim]);
 
     // Unmap the evicted page, then mark the frame free
-    pageTable[fte->vpage].frame = NO_FRAME;
+    page_unmap(victim);
     *fte = (fte_t){0};
 
     return victim;
