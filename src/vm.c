@@ -5,6 +5,7 @@
 #include "page.h"
 #include "hardware/exception.h"
 #include "hardware/sync.h"
+#include "hardware/timer.h"
 
 #define SHCSR  (*(volatile uint32_t *)0xE000ED24)
 #define CFSR   (*(volatile uint32_t *)0xE000ED28)
@@ -479,8 +480,10 @@ static void vm_page_in_range(uint32_t addr, uint32_t span) {
             // Fill it: from the card if this page was ever written, else zeros
             if (written[vp / 8] & (1u << (vp % 8)))
                 page_read(vp, frames[f]);
-            else
+            else {
                 memset(frames[f], 0, PAGE_SIZE);
+                vm_stats.zero_fills++;
+            }
 
             pageTable[vp].frame = f;
             frameTable[f] = (fte_t){ .vpage = vp, .valid = true };   // clean
@@ -575,7 +578,10 @@ static void vm_execute(const fault_ctx_t *ctx, const mem_op_t *op) {
 // Fault entry (called from isr_memmanage in fault_entry.S)
 // ---------------------------------------------------------------------------
 
+vm_stats_t vm_stats;
+
 void vm_fault_handler(uint32_t *hw, uint32_t *saved, uint32_t exc_return) {
+    uint64_t t0 = time_us_64();
     fault_ctx_t ctx = { .hw = hw, .saved = saved, .exc_return = exc_return };
     uint32_t cfsr = CFSR;
 
@@ -600,6 +606,23 @@ void vm_fault_handler(uint32_t *hw, uint32_t *saved, uint32_t exc_return) {
 
     // 8. Clear the MemManage status bits (write 1 to clear)
     CFSR = cfsr & CFSR_MMFSR_MASK;
+
+    vm_stats.faults++;
+    vm_stats.handler_us += time_us_64() - t0;
+}
+
+// The fault handler updates the counters; masking interrupts also masks
+// MemManage, so the copy can't be torn. (Doesn't touch VM memory.)
+void vm_stats_get(vm_stats_t *out) {
+    uint32_t s = save_and_disable_interrupts();
+    *out = vm_stats;
+    restore_interrupts(s);
+}
+
+void vm_stats_reset(void) {
+    uint32_t s = save_and_disable_interrupts();
+    vm_stats = (vm_stats_t){0};
+    restore_interrupts(s);
 }
 
 // ---------------------------------------------------------------------------
@@ -685,6 +708,7 @@ vm_err_t vm_init(sd_card_t *card) {
     restore_interrupts(irq);
 
     vm_heap_init();
+    vm_stats_reset();
     return VM_OK;
 }
 

@@ -11,7 +11,7 @@ pico_sdk_init()
 
 set(PAGE_SIZE 4096 CACHE STRING "VM page size in bytes (multiple of 512)")
 set(V_MEM 16777216 CACHE STRING "Virtual memory size in bytes (multiple of PAGE_SIZE)")
-set(P_MEM 65536 CACHE STRING "RAM for page frames in bytes (multiple of PAGE_SIZE)")
+set(P_MEM 262144 CACHE STRING "RAM for page frames in bytes (multiple of PAGE_SIZE)")
 
 # VM library
 file(GLOB PICOVM_SRCS CONFIGURE_DEPENDS src/*.c src/*.cpp)

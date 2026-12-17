@@ -2,6 +2,7 @@
 #include "page.h"
 #include "vm.h"
 #include <string.h>
+#include "hardware/timer.h"
 
 static sd_card_t *vm_card; // Backing store, set by page_init()
 
@@ -34,13 +35,19 @@ uint8_t written[(PAGES + 7) / 8];
 
 // Virtual page vp lives at byte vp * PAGE_SIZE on the card
 void page_read(uint32_t vp, uint8_t *frame) {
+    uint64_t t0 = time_us_64();
     if (sd_read(vm_card, (uint64_t)vp * PAGE_SIZE, frame, PAGE_SIZE) != SD_OK)
         panic_handler();
+    vm_stats.sd_read_us += time_us_64() - t0;
+    vm_stats.page_reads++;
 }
 
 void page_write(uint32_t vp, const uint8_t *frame) {
+    uint64_t t0 = time_us_64();
     if (sd_write(vm_card, (uint64_t)vp * PAGE_SIZE, frame, PAGE_SIZE) != SD_OK)
         panic_handler();
+    vm_stats.sd_write_us += time_us_64() - t0;
+    vm_stats.writebacks++;
     written[vp / 8] |= 1u << (vp % 8);
 }
 
@@ -61,6 +68,7 @@ uint16_t find_swap(void) {
 
     // Write back if dirty, so the card has the latest copy (this also sets
     // the page's bit in written[], so the next page-in reads it back)
+    vm_stats.evictions++;
     if (fte->dirty)
         page_write(fte->vpage, frames[victim]);
 

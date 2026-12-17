@@ -65,6 +65,9 @@ void page_write(uint32_t vp, const uint8_t *frame);
 // pageTable entry to NO_FRAME. Returns the freed frame's number.
 uint16_t find_swap(void);
 
+// Counters, updated by the fault path (defined in vm.c)
+extern vm_stats_t vm_stats;
+
 // Check the card and reset the page and frame tables; called by vm_init()
 vm_err_t page_init(sd_card_t *card);
 

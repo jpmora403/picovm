@@ -58,6 +58,24 @@ void *vm_calloc(size_t count, size_t size);
 void *vm_realloc(void *ptr, size_t size);
 void  vm_free(void *ptr);
 
+// Performance counters, accumulated since vm_init() or the last
+// vm_stats_reset(). Times are in microseconds, measured inside the fault
+// handler (exception entry and return, a few dozen cycles each, aren't
+// included).
+typedef struct {
+    uint32_t faults;        // VM accesses handled (one per load/store instruction)
+    uint32_t page_reads;    // pages read from the SD card
+    uint32_t zero_fills;    // pages brought in as zeros (never written to the card)
+    uint32_t evictions;     // frames reclaimed by find_swap
+    uint32_t writebacks;    // dirty pages written to the SD card
+    uint64_t handler_us;    // total time in the fault handler, SD included
+    uint64_t sd_read_us;    // time in SD reads
+    uint64_t sd_write_us;   // time in SD writes
+} vm_stats_t;
+
+void vm_stats_get(vm_stats_t *out);   // consistent snapshot
+void vm_stats_reset(void);
+
 // Called on a fault the VM can't handle. The library's default disables
 // interrupts and loops; define your own to override it. Must not return.
 __attribute__((noreturn)) void panic_handler(void);

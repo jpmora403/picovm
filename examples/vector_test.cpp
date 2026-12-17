@@ -12,6 +12,34 @@
 
 static constexpr std::size_t COUNT = 256 * 1024;   // 1 MB of uint32_t
 
+// Print the VM counters for one phase of the test
+static void print_stats(const char *phase, uint64_t wall_us) {
+    vm_stats_t st;
+    vm_stats_get(&st);
+    uint64_t sd_us = st.sd_read_us + st.sd_write_us;
+    uint64_t emu_us = st.handler_us > sd_us ? st.handler_us - sd_us : 0;
+    printf("  [%s] wall %llu ms\n", phase, wall_us / 1000);
+    printf("    faults %lu, page reads %lu, zero fills %lu, evictions %lu, writebacks %lu\n",
+           (unsigned long)st.faults, (unsigned long)st.page_reads,
+           (unsigned long)st.zero_fills, (unsigned long)st.evictions,
+           (unsigned long)st.writebacks);
+    printf("    in handler %llu ms: SD read %llu ms, SD write %llu ms, emulation %llu ms\n",
+           st.handler_us / 1000, st.sd_read_us / 1000, st.sd_write_us / 1000, emu_us / 1000);
+    if (st.faults)
+        printf("    per fault: %.2f us emulation, %.2f us overall in handler\n",
+               (double)emu_us / st.faults, (double)st.handler_us / st.faults);
+    if (st.page_reads)
+        printf("    per page read: %llu us", st.sd_read_us / st.page_reads);
+    if (st.writebacks)
+        printf("%s per writeback: %llu us", st.page_reads ? "," : "   ",
+               st.sd_write_us / st.writebacks);
+    if (st.page_reads || st.writebacks)
+        printf("\n");
+    printf("    outside handler (your code + exception entry/exit): %llu ms\n",
+           wall_us > st.handler_us ? (wall_us - st.handler_us) / 1000 : 0);
+    stdio_flush();
+}
+
 // Stop without returning from main: returning calls exit(), which hits a
 // breakpoint (a HardFault without a debugger) before USB sends the output.
 [[noreturn]] static void halt() {
@@ -133,6 +161,7 @@ int main() {
     printf("  read back 0x%08lx\n", (unsigned long)probe[0]);
     stdio_flush();
 
+    vm_stats_reset();
     absolute_time_t t0 = get_absolute_time();
     std::vector<uint32_t> v;
     for (std::size_t i = 0; i < COUNT; i++) {
@@ -141,10 +170,12 @@ int main() {
             printf("  %7u elements, %4u KB, data at %p\n",
                    (unsigned)i, (unsigned)(i * 4 / 1024), (void *)v.data());
     }
+    uint64_t fill_us = absolute_time_diff_us(t0, get_absolute_time());
     printf("Filled %u elements (%u KB) in %llu ms\n", (unsigned)v.size(),
-           (unsigned)(v.size() * 4 / 1024),
-           absolute_time_diff_us(t0, get_absolute_time()) / 1000);
+           (unsigned)(v.size() * 4 / 1024), fill_us / 1000);
+    print_stats("fill", fill_us);
 
+    vm_stats_reset();
     t0 = get_absolute_time();
     std::size_t bad = 0;
     for (std::size_t i = 0; i < v.size(); i++) {
@@ -153,8 +184,9 @@ int main() {
                 printf("  mismatch at %u: 0x%08lx\n", (unsigned)i, (unsigned long)v[i]);
         }
     }
-    printf("Verified in %llu ms: %s (%u bad)\n",
-           absolute_time_diff_us(t0, get_absolute_time()) / 1000,
+    uint64_t verify_us = absolute_time_diff_us(t0, get_absolute_time());
+    printf("Verified in %llu ms: %s (%u bad)\n", verify_us / 1000,
            bad ? "FAIL" : "PASS", (unsigned)bad);
+    print_stats("verify", verify_us);
     halt();
 }

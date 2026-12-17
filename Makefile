@@ -1,8 +1,8 @@
-PAGE_SIZE ?= 1024
+PAGE_SIZE ?= 4096# VM page size in bytes (multiple of 512); see docs/performance.md
 
 V_MEM ?= 16777216
 
-P_MEM ?= 65536# RAM for page frames (P_MEM / PAGE_SIZE frames)
+P_MEM ?= 262144# RAM for page frames (P_MEM / PAGE_SIZE frames)
 
 PICO_BUILD := build/pico# CMake (Pico SDK) build directory
 
