@@ -32,7 +32,43 @@ files.
   | VCC | VBUS, 5V (pin 40): the breakout has its own regulator, and on 3V3 the card times out during init |
   | GND | any GND |
 
-## Using it
+## Running a program unchanged
+
+Any program with an ordinary `int main(int argc, char **argv)` can run on the
+Pico without changes. Add it in `CMakeLists.txt`:
+
+```cmake
+add_executable(myprog myprog.c other.c)
+picovm_program(myprog MALLOC_IN_VM ARGS "model.bin -n 64 -i \"Once upon a time\"")
+```
+
+then `make flash FW=myprog` and `make monitor`. Before `main`, the wrapper
+(`src/main/vm_main.c`):
+- waits for a terminal on USB serial (`NO_WAIT` to skip);
+- sets up the SD card and calls `vm_init`, which mounts the card and opens the
+  swap file;
+- builds `argv` from `ARGS`, shell style: `"double"` and `'single'` quotes,
+  `\` escapes the next character. `argv[0]` is the target's name.
+
+The program can then use:
+- `malloc` & co. in virtual memory, with `MALLOC_IN_VM` (C++ `new` always is);
+- files: `fopen`, `open`, `mmap`, ...;
+- `printf` and `stdin` over USB.
+
+When `main` returns, or on `exit`, `abort` or a failed `assert`:
+- open `FILE`s are flushed and files closed, so their data reaches the card;
+- `[name exited with status N]` is printed;
+- the board idles with USB alive, so `make flash` works without BOOTSEL.
+
+A panic or HardFault reboots the board and the next start prints a crash
+report instead of running the program again.
+
+The wrapper works through the linker (`-Wl,--wrap=main`): the SDK's start-up
+code calls `__wrap_main`, which calls the program's own `main`. It defines
+`panic_handler` and `_exit`, so the program must not. To use other SD pins,
+define `void picovm_sd_config(sd_config_t *cfg)`.
+
+## Using the library directly
 
 ```c
 #include "vm.h"
@@ -294,6 +330,10 @@ Firmware images:
   files in a scratch folder, and leaves `/picovm.txt`. On a card with no
   filesystem it offers to format it (FAT32 up to 32 GB, exFAT above), only
   after you type `F`.
+- `args_demo` (`examples/args_demo.c`): an unchanged C program built with
+  `picovm_program`. It prints its arguments and the file its previous run
+  left (written without `fclose`, so it shows that `exit` flushes), allocates
+  1 MB with `malloc`, and exits with status 3.
 - `vm_fs_test` (`examples/vm_fs_test.cpp`): the VM and files together. Writes
   a 1 MB file from a buffer in virtual memory and reads it back into another,
   with the `FIL` in virtual memory too, while the VM pages heavily.
@@ -331,6 +371,7 @@ src/swap.c                    swap file: find or create it contiguous on the car
 src/vm_heap.c                 VM heap allocator
 src/vm_mmap.c                 mmap/munmap/msync (include/sys/mman.h)
 src/vm_new.cpp                C++ operator new/delete
+src/main/vm_main.c            main wrapper for picovm_program() (compiled into each program)
 src/arch/armv8m/fault_entry.S MemManage entry stub (saves FP registers for VLDR/VSTR/...)
 drivers/                      SD card and SPI drivers; sd_diskio.c connects FatFs to the card, ffconf.h configures it,
                               fs_posix.c puts the C library's file calls (fopen, open, ...) on FatFs
