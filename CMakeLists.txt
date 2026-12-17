@@ -28,9 +28,10 @@ target_compile_options(sd PRIVATE -Wall -Wextra)
 
 # FatFs (ChaN, third_party/fatfs) on the SD card; config in drivers/ffconf.h
 add_library(fatfs STATIC third_party/fatfs/ff.c third_party/fatfs/ffunicode.c
-            third_party/fatfs/ffsystem.c drivers/sd_diskio.c)
+            third_party/fatfs/ffsystem.c drivers/sd_diskio.c drivers/fs_posix.c)
 target_include_directories(fatfs PUBLIC third_party/fatfs drivers)
-target_link_libraries(fatfs PUBLIC sd)
+target_link_libraries(fatfs PUBLIC sd pico_stdio)
+target_compile_options(fatfs PRIVATE $<$<COMPILE_LANGUAGE:C>:-Wall>)
 
 # The VM library uses the SD driver (and through it the Pico SDK)
 target_link_libraries(picovm PUBLIC sd fatfs hardware_exception hardware_sync)
@@ -81,6 +82,11 @@ picovm_firmware(vm_fs_test)
 add_executable(fp_test examples/fp_test.cpp)
 target_link_libraries(fp_test picovm pico_stdlib hardware_watchdog hardware_exception)
 picovm_firmware(fp_test)
+
+add_executable(stdio_test examples/stdio_test.c)
+target_link_libraries(stdio_test picovm pico_stdlib)
+picovm_redirect_malloc(examples/stdio_test.c)
+picovm_firmware(stdio_test)
 
 add_executable(sd_test examples/sd_test.c)
 target_link_libraries(sd_test sd pico_stdlib)

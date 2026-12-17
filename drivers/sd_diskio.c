@@ -22,8 +22,22 @@ static DRESULT result(sd_err_t e) {
     return e == SD_OK ? RES_OK : e == SD_ERR_RANGE || e == SD_ERR_PARAM ? RES_PARERR : RES_ERROR;
 }
 
+void fs_posix_reset(void);      // fs_posix.c
+
+// Used only if the program hasn't mounted the card itself
+static FATFS auto_fs;
+
 void sd_diskio_attach(sd_card_t *card) {
     disk_card = card;
+    // Also links in fs_posix.c (the C library's file calls on FatFs), whose
+    // definitions replace the SDK's weak placeholders
+    fs_posix_reset();
+}
+
+FRESULT sd_diskio_automount(void) {
+    if (!disk_card)
+        return FR_NOT_READY;
+    return f_mount(&auto_fs, "", 1);
 }
 
 DSTATUS disk_status(BYTE pdrv) {

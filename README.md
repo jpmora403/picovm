@@ -167,6 +167,37 @@ sd_diskio_attach(&card);        // after sd_init
 f_mount(&fs, "", 1);            // then f_open, f_read, f_write, f_mkdir, ...
 ```
 
+### C library file functions
+
+`fopen`, `fread`, `fwrite`, `fseek`, `ftell`, `fprintf`, `fgets`, `fclose`, and
+the POSIX calls `open`, `read`, `write`, `lseek`, `close`, `stat`, `fstat`,
+`mkdir`, `rename`, `remove`/`unlink` work on the card as they do on a PC,
+so existing code runs unchanged:
+
+```c
+FILE *f = fopen("/model.bin", "rb");
+fseek(f, 0, SEEK_END);
+long size = ftell(f);
+rewind(f);
+float *w = malloc(size);        // in virtual memory with picovm_redirect_malloc
+fread(w, 1, size, f);
+fclose(f);
+```
+
+`drivers/fs_posix.c` implements newlib's system calls (`_open`, `_read`, ...)
+on FatFs, replacing the SDK's placeholders. It's linked in whenever the card
+is attached (`vm_init` or `sd_diskio_attach`), and mounts the card on first
+use if nothing has. Paths are FatFs paths: `/dir/file` and `dir/file` both
+start at the root (no current directory). File descriptors 0–2 stay the
+console. Up to 8 files are open at once (`-DFS_MAX_OPEN=n`). Errors set
+`errno` (`ENOENT`, `EEXIST`, `EACCES`, `EMFILE`, `ENOSPC`, `EIO`, ...).
+
+Writes reach the card on `fclose`/`close` (or when FatFs's sector buffer
+fills): close files before power-off. `rename` replaces an existing
+destination file, like POSIX. FAT has no hard links, so `link` fails.
+
+### FatFs buffers in virtual memory
+
 Buffers, `FIL` and `FATFS` objects may be in virtual memory. The disk layer
 copies data for VM addresses through a 2 KB SRAM buffer, because a page fault
 in the middle of a card transfer would start the VM's own card command inside
@@ -231,6 +262,11 @@ Firmware images:
 - `vm_fs_test` (`examples/vm_fs_test.cpp`): the VM and files together. Writes
   a 1 MB file from a buffer in virtual memory and reads it back into another,
   with the `FIL` in virtual memory too, while the VM pages heavily.
+- `stdio_test` (`examples/stdio_test.c`): the C library's file functions,
+  written as ordinary C with `malloc` redirected to the VM heap: text with
+  `fprintf`/`fgets` and append, 2 MB through `fwrite`/`fread` with `ftell` for
+  the size, random `fseek`, `r+b` updates, `open`/`read`/`lseek`, `errno` cases,
+  `stat`/`mkdir`/`rename`/`remove`.
 - `fp_test` (`examples/fp_test.cpp`): floating-point loads/stores in virtual
   memory. All 32 S registers through `VLDM`/`VSTM`, `VLDR`/`VSTR` single and
   double, and `float`/`double` arrays bigger than the page frames.
@@ -256,7 +292,8 @@ src/swap.c                    swap file: find or create it contiguous on the car
 src/vm_heap.c                 VM heap allocator
 src/vm_new.cpp                C++ operator new/delete
 src/arch/armv8m/fault_entry.S MemManage entry stub (saves FP registers for VLDR/VSTR/...)
-drivers/                      SD card and SPI drivers; sd_diskio.c connects FatFs to the card, ffconf.h configures it
+drivers/                      SD card and SPI drivers; sd_diskio.c connects FatFs to the card, ffconf.h configures it,
+                              fs_posix.c puts the C library's file calls (fopen, open, ...) on FatFs
 third_party/fatfs/            ChaN's FatFs R0.15, unmodified (1-clause BSD-style license)
 examples/                     test firmware (test_util.h: shared start-up, crash report, counters)
 docs/performance.md           measurements and tuning

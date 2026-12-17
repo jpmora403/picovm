@@ -6,10 +6,6 @@
 #include "swap.h"
 #include "sd_diskio.h"
 
-// Our mount, used only if the program hasn't mounted the card itself.
-// Stays mounted, so the program can use f_open etc. without f_mount.
-static FATFS vm_fs;
-
 // Is the open file one unbroken run of clusters? Uses FatFs' cluster map:
 // a contiguous file needs a single fragment (4 table entries).
 static FRESULT is_contiguous(FIL *f, bool *contig) {
@@ -31,8 +27,8 @@ vm_err_t swap_open(sd_card_t *card, uint32_t *first_block) {
     FIL f;
     FRESULT r = f_open(&f, VM_SWAP_FILE, FA_READ | FA_WRITE | FA_OPEN_ALWAYS);
     if (r == FR_NOT_ENABLED) {
-        // Not mounted yet: mount it ourselves (1 = now, to report errors here)
-        r = f_mount(&vm_fs, "", 1);
+        // Not mounted yet: mount it (stays mounted for the program's files)
+        r = sd_diskio_automount();
         if (r != FR_OK)
             return fs_err(r);
         r = f_open(&f, VM_SWAP_FILE, FA_READ | FA_WRITE | FA_OPEN_ALWAYS);

@@ -182,6 +182,14 @@ FatFs with buffers in virtual memory (`vm_fs_test`): 1 MB written in 6.3 s and
 read in 5.7 s, against 1.9 s / 1.75 s with SRAM buffers (`fs_test`). The data
 goes through a 2 KB SRAM buffer, one fault per word.
 
+## C library file functions (stdio_test)
+
+`fwrite` of 2 MB from a `malloc`'d buffer in virtual memory: 10.9 s; `fread`
+of it back into another: 15.8 s (about 190 and 130 KB/s). Every word goes
+through the 2 KB SRAM bounce buffer with a fault on the VM side, plus paging
+of the 2 MB buffers through 256 KB of frames. To SRAM buffers FatFs reaches
+about 550–600 KB/s (`fs_test`).
+
 ## What would help next
 
 Using the 4 KB numbers:
@@ -192,6 +200,10 @@ Using the 4 KB numbers:
    - run the handler and the SD driver from SRAM instead of flash, which
      avoids XIP cache misses.
 2. **25 MHz SPI:** reads are now mostly transfer time.
+3. **File I/O straight into page frames:** for a whole page of a VM buffer,
+   the disk layer could page it in, pin it, and have the SD driver read into
+   or write from the frame directly. No fault per word, no bounce copy, so
+   `fread` into VM memory would run near SD speed.
 
 ## Reproducing
 
