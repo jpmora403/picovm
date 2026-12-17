@@ -68,6 +68,45 @@ code calls `__wrap_main`, which calls the program's own `main`. It defines
 `panic_handler` and `_exit`, so the program must not. To use other SD pins,
 define `void picovm_sd_config(sd_config_t *cfg)`.
 
+### Example: llama2.c
+
+`third_party/llama2c/run.c` is Karpathy's llama2.c inference program,
+unmodified. It loads its weights with `mmap` and allocates with `malloc`, and
+it runs on the Pico through `picovm_program(llama2c ...)`:
+
+```
+make upload FILES="stories260K.bin tok512.bin"   # model files to the card, over USB
+make flash FW=llama2c
+make monitor
+```
+
+The model files are from https://huggingface.co/karpathy/tinyllamas
+(`stories260K/`). With `-t 0.0` the output is deterministic and matches
+`run.c` on a PC word for word:
+
+```
+$ llama2c stories260K.bin -z tok512.bin -t 0.0 -n 64 -s 42 -i "Once upon a time"
+Once upon a time, there was a little girl named Lily. She loved to play outside in the park. One day, she saw a big, red ball. She wanted to play with it, but it was too high.
+Lily
+achieved tok/s: 0.247660
+```
+
+About 4 s per token: every weight read is a fault.
+
+### Copying files to the card without a card reader
+
+`make upload FILES="a.bin b.bin"` flashes the `upload` firmware
+(`tools/upload.c`) and sends the files to the card's root over USB serial,
+checking each with CRC32. `scripts/upload.py` also does `ls`, `rm` and `df`:
+
+```
+dev=$(bash scripts/attach.sh)
+python3 scripts/upload.py $dev put local.bin /dir/name.bin
+python3 scripts/upload.py $dev ls /
+```
+
+About 230 KB/s.
+
 ## Using the library directly
 
 ```c
@@ -311,6 +350,7 @@ The 1 GB limit is the free address window the MPU leaves for the VM
 | `make lib` | Builds the library (`build/pico/libpicovm.a`) through CMake and the Pico SDK |
 | `make firmware FW=name` | Builds only that firmware image |
 | `make flash FW=name` | Builds it and flashes it, rebooting the board into BOOTSEL over USB first |
+| `make upload FILES="..."` | Copies files to the SD card's root over USB |
 | `make monitor` | Attaches the Pico's USB serial to WSL and opens picocom (exit with Ctrl-A Ctrl-X) |
 | `make clean` | Removes build outputs, keeps CMake's configuration |
 | `make distclean` | Also removes `build/pico` |
@@ -349,6 +389,8 @@ Firmware images:
 - `fp_test` (`examples/fp_test.cpp`): floating-point loads/stores in virtual
   memory. All 32 S registers through `VLDM`/`VSTM`, `VLDR`/`VSTR` single and
   double, and `float`/`double` arrays bigger than the page frames.
+- `llama2c` (`third_party/llama2c/run.c`): llama2.c, unmodified (see above).
+- `upload` (`tools/upload.c`): receives files over USB for `make upload`.
 - `sd_test` (`examples/sd_test.c`): SD card smoke test, without the VM. Its
   optional write test (press `w`) overwrites a few blocks in the middle of the
   card and then restores them.
@@ -376,6 +418,11 @@ src/arch/armv8m/fault_entry.S MemManage entry stub (saves FP registers for VLDR/
 drivers/                      SD card and SPI drivers; sd_diskio.c connects FatFs to the card, ffconf.h configures it,
                               fs_posix.c puts the C library's file calls (fopen, open, ...) on FatFs
 third_party/fatfs/            ChaN's FatFs R0.15, unmodified (1-clause BSD-style license)
+tools/upload.c                firmware behind `make upload`
+scripts/                      flash.ps1, attach.sh (USB to WSL), monitor.sh, upload.py
+third_party/llama2c/          llama2.c's run.c (MIT), unmodified
+include/picovm_posix.h        POSIX declarations newlib lacks (clock_gettime), force-included by picovm_program
+src/vm_time.c                 clock_gettime / clock_getres
 examples/                     test firmware (test_util.h: shared start-up, crash report, counters)
 docs/performance.md           measurements and tuning
 ```

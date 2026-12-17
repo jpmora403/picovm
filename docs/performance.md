@@ -210,6 +210,13 @@ stub reads the faulting instruction to spot FP ones, and the IT state is
 checked. mmap adds about 0.07 µs, the check for a mapped file when a page
 isn't in RAM and the read-only check on stores.
 
+## llama2.c, stories260K
+
+`run.c` unmodified, `-t 0.0 -n 64`: 0.25 tokens/s, about 4 s per token. The
+model has 260K parameters, and every weight access is a fault (the 1 MB of
+weights fit in neither the 256 KB of frames nor a cache, and each `float`
+load is emulated at about 3.5 µs). The output matches a PC run exactly.
+
 ## What would help next
 
 Using the 4 KB numbers:

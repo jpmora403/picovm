@@ -86,6 +86,13 @@ flash: firmware
 	if [ -n "$$busid" ]; then echo "Detaching Pico ($$busid) from WSL"; usbipd.exe detach --busid $$busid; sleep 2; fi
 	powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$$(wslpath -w scripts/flash.ps1)" -Uf2 "$$(wslpath -w $(PICO_UF2))"
 
+# Copy files to the SD card's root over USB (no card reader needed):
+#   make upload FILES="model.bin tok.bin"
+upload:
+	@test -n "$(FILES)" || { echo 'usage: make upload FILES="file ..."'; exit 1; }
+	$(MAKE) flash FW=upload
+	@dev=$$(bash scripts/attach.sh) && python3 scripts/upload.py $$dev put $(FILES) && python3 scripts/upload.py $$dev ls
+
 # Serial console via picocom (BAUD=... to override; exit with Ctrl-A Ctrl-X)
 monitor:
 	@bash scripts/monitor.sh
@@ -103,4 +110,4 @@ clean:
 distclean: clean
 	rm -rf $(PICO_BUILD)
 
-.PHONY: all lib test clean distclean firmware flash monitor
+.PHONY: all lib test clean distclean firmware flash monitor upload

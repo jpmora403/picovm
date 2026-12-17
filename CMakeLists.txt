@@ -90,6 +90,10 @@ const int picovm_program_wait = ${wait};
                                 PROPERTIES COMPILE_OPTIONS "-Wall;-Wextra")
     target_link_libraries(${target} picovm pico_stdlib hardware_exception hardware_watchdog)
     target_link_options(${target} PRIVATE -Wl,--wrap=main)
+    # POSIX declarations newlib leaves out here (clock_gettime, ...)
+    # (C and C++ only: the target also builds some of the SDK's assembly)
+    target_compile_options(${target} PRIVATE
+        "$<$<COMPILE_LANGUAGE:C,CXX>:-include;${CMAKE_CURRENT_SOURCE_DIR}/include/picovm_posix.h>")
     picovm_firmware(${target})
 endfunction()
 
@@ -137,6 +141,18 @@ picovm_firmware(mmap_test)
 add_executable(args_demo examples/args_demo.c)
 picovm_program(args_demo MALLOC_IN_VM
                ARGS "1024 /args_demo.txt \"two words\" 'single quoted' back\\ slash")
+
+# llama2.c's run.c, unmodified (third_party/llama2c). Model and tokenizer
+# files go in the card's root directory.
+add_executable(llama2c third_party/llama2c/run.c)
+target_link_libraries(llama2c m)
+picovm_program(llama2c MALLOC_IN_VM
+               ARGS "stories260K.bin -z tok512.bin -t 0.0 -n 64 -s 42 -i \"Once upon a time\"")
+
+# Receives files over USB serial onto the SD card (scripts/upload.py)
+add_executable(upload tools/upload.c)
+target_link_libraries(upload fatfs pico_stdlib)
+picovm_firmware(upload)
 
 add_executable(sd_test examples/sd_test.c)
 target_link_libraries(sd_test sd pico_stdlib)
