@@ -19,6 +19,7 @@
 #include <sys/types.h>
 #include <unistd.h>
 #include "sd_diskio.h"
+#include "fs_posix.h"
 #if LIB_PICO_STDIO
 #include "pico/stdio.h"
 #include "pico/time.h"
@@ -44,6 +45,11 @@ void fs_posix_reset(void) {
             fds[i].fil = NULL;
         }
     }
+}
+
+FIL *fs_posix_file(int fd) {
+    unsigned i = (unsigned)(fd - FD_FIRST);
+    return i < FS_MAX_OPEN ? fds[i].fil : NULL;
 }
 
 static int fs_errno(FRESULT r) {

@@ -114,8 +114,9 @@ an SD read. Pages the block only partly covered are kept.
 
 ```c
 vm_stats_t st;
-vm_stats_get(&st);   // faults, page_reads, zero_fills, evictions, writebacks,
-                     // discards, handler_us, sd_read_us, sd_write_us
+vm_stats_get(&st);   // faults, page_reads (map_reads of them from mmap'd files),
+                     // zero_fills, evictions, writebacks, discards,
+                     // handler_us, sd_read_us, sd_write_us
 vm_stats_reset();
 ```
 
@@ -196,6 +197,40 @@ Writes reach the card on `fclose`/`close` (or when FatFs's sector buffer
 fills): close files before power-off. `rename` replaces an existing
 destination file, like POSIX. FAT has no hard links, so `link` fails.
 
+### mmap
+
+`<sys/mman.h>` maps a file into virtual memory, as on a PC:
+
+```c
+int fd = open("/model.bin", O_RDONLY);
+struct stat sb;
+fstat(fd, &sb);
+const float *w = mmap(NULL, sb.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+close(fd);                      // the mapping stays valid
+... w[i] ...                    // pages are read from the file on first touch
+munmap((void *)w, sb.st_size);
+```
+
+`mmap` reserves a page-aligned range in the VM heap and records where the
+file's clusters are on the card (fragmented files are fine). A mapped page is
+read from the file when first touched, straight through the SD driver. If it's
+evicted while clean, it's read again from the file later. Nothing is copied
+up front, so mapping a file much bigger than SRAM costs nothing until it's
+read.
+
+- `PROT_READ` with `MAP_PRIVATE` or `MAP_SHARED`; a store into such a mapping
+  calls `panic_handler()` (a PC would raise `SIGSEGV`).
+- `PROT_READ | PROT_WRITE` with `MAP_PRIVATE`: copy-on-write. Changed pages go
+  to the swap file and the file itself never changes.
+- `MAP_ANONYMOUS` (`fd` -1): zeroed memory.
+- `offset` must be a multiple of `PAGE_SIZE`. Past the end of the file, the
+  last page reads as zeros.
+- Not supported: writable `MAP_SHARED` (`ENOTSUP`: changes wouldn't reach the
+  file), `MAP_FIXED`, unmapping part of a mapping. Up to 8 mappings
+  (`-DVM_MMAP_MAX=n`).
+- Don't change, truncate or delete a file while it's mapped: the mapping
+  reads the card blocks it had at `mmap` time.
+
 ### FatFs buffers in virtual memory
 
 Buffers, `FIL` and `FATFS` objects may be in virtual memory. The disk layer
@@ -267,6 +302,10 @@ Firmware images:
   `fprintf`/`fgets` and append, 2 MB through `fwrite`/`fread` with `ftell` for
   the size, random `fseek`, `r+b` updates, `open`/`read`/`lseek`, `errno` cases,
   `stat`/`mkdir`/`rename`/`remove`.
+- `mmap_test` (`examples/mmap_test.c`): `open` + `mmap` of a 1.5 MB file that
+  is fragmented on the card (49 pieces): whole file, from an offset, private
+  writes that don't reach the file, a `float` array from a mapped file,
+  `MAP_ANONYMOUS`, and the error cases.
 - `fp_test` (`examples/fp_test.cpp`): floating-point loads/stores in virtual
   memory. All 32 S registers through `VLDM`/`VSTM`, `VLDR`/`VSTR` single and
   double, and `float`/`double` arrays bigger than the page frames.
@@ -290,6 +329,7 @@ src/vm.c                      fault handler, instruction decoder, emulation, MPU
 src/page.c                    frame table, inverted page table, SD page I/O, eviction (clock), discard
 src/swap.c                    swap file: find or create it contiguous on the card's filesystem
 src/vm_heap.c                 VM heap allocator
+src/vm_mmap.c                 mmap/munmap/msync (include/sys/mman.h)
 src/vm_new.cpp                C++ operator new/delete
 src/arch/armv8m/fault_entry.S MemManage entry stub (saves FP registers for VLDR/VSTR/...)
 drivers/                      SD card and SPI drivers; sd_diskio.c connects FatFs to the card, ffconf.h configures it,

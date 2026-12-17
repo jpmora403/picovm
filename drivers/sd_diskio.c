@@ -22,7 +22,7 @@ static DRESULT result(sd_err_t e) {
     return e == SD_OK ? RES_OK : e == SD_ERR_RANGE || e == SD_ERR_PARAM ? RES_PARERR : RES_ERROR;
 }
 
-void fs_posix_reset(void);      // fs_posix.c
+#include "fs_posix.h"
 
 // Used only if the program hasn't mounted the card itself
 static FATFS auto_fs;

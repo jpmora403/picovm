@@ -88,6 +88,10 @@ target_link_libraries(stdio_test picovm pico_stdlib)
 picovm_redirect_malloc(examples/stdio_test.c)
 picovm_firmware(stdio_test)
 
+add_executable(mmap_test examples/mmap_test.c)
+target_link_libraries(mmap_test picovm pico_stdlib)
+picovm_firmware(mmap_test)
+
 add_executable(sd_test examples/sd_test.c)
 target_link_libraries(sd_test sd pico_stdlib)
 picovm_firmware(sd_test)

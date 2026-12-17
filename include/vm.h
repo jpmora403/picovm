@@ -80,6 +80,7 @@ typedef struct {
     uint32_t evictions;     // frames reclaimed by find_swap
     uint32_t writebacks;    // dirty pages written to the SD card
     uint32_t discards;      // resident pages dropped by vm_free, never written back
+    uint32_t map_reads;     // of page_reads: pages read from mmap'd files
     uint64_t handler_us;    // total time in the fault handler, SD included
     uint64_t sd_read_us;    // time in SD reads
     uint64_t sd_write_us;   // time in SD writes

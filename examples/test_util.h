@@ -17,8 +17,8 @@ static void print_stats(const char *phase, uint64_t wall_us) {
     uint64_t sd_us = st.sd_read_us + st.sd_write_us;
     uint64_t emu_us = st.handler_us > sd_us ? st.handler_us - sd_us : 0;
     printf("  [%s] wall %llu ms\n", phase, wall_us / 1000);
-    printf("    faults %lu, page reads %lu, zero fills %lu, evictions %lu, writebacks %lu, discards %lu\n",
-           (unsigned long)st.faults, (unsigned long)st.page_reads,
+    printf("    faults %lu, page reads %lu (%lu from mapped files), zero fills %lu, evictions %lu, writebacks %lu, discards %lu\n",
+           (unsigned long)st.faults, (unsigned long)st.page_reads, (unsigned long)st.map_reads,
            (unsigned long)st.zero_fills, (unsigned long)st.evictions,
            (unsigned long)st.writebacks, (unsigned long)st.discards);
     printf("    in handler %llu ms: SD read %llu ms, SD write %llu ms, emulation %llu ms\n",

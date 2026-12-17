@@ -4,6 +4,7 @@
 #include "vm.h"
 #include "page.h"
 #include "swap.h"
+#include "vm_mmap.h"
 #include "hardware/exception.h"
 #include "hardware/sync.h"
 #include "hardware/timer.h"
@@ -538,6 +539,8 @@ static void vm_page_in_range(uint32_t addr, uint32_t span) {
             // Fill it: from the card if this page was ever written, else zeros
             if (written[vp / 8] & (1u << (vp % 8)))
                 page_read(vp, frames[f]);
+            else if (mmap_fill_page(vp, frames[f]))
+                ;                      // mapped file: from the file (or zeros past its end)
             else {
                 memset(frames[f], 0, PAGE_SIZE);
                 vm_stats.zero_fills++;
@@ -636,6 +639,8 @@ static void vm_execute(const fault_ctx_t *ctx, const mem_op_t *op) {
     uint32_t mmfar = MMFAR;
     if (mmfar - op->addr >= span)   // unsigned: also catches mmfar < addr
         panic_handler();
+    if (!op->load && mmap_readonly(op->addr, span))
+        panic_handler();            // store into a read-only mapping (SIGSEGV)
 
     vm_page_in_range(op->addr, span);
 
@@ -670,6 +675,8 @@ static void vm_execute_fp(const fault_ctx_t *ctx, const mem_op_t *op) {
         panic_handler();
     uint32_t mmfar = MMFAR;
     if (mmfar - op->addr >= span)
+        panic_handler();
+    if (!op->load && mmap_readonly(op->addr, span))
         panic_handler();
 
     vm_page_in_range(op->addr, span);
@@ -820,6 +827,7 @@ vm_err_t vm_init(sd_card_t *card) {
     if (err != VM_OK)
         return err;
     page_init(card, first_block);
+    mmap_init(card);
 
     uint32_t irq = save_and_disable_interrupts();
     exception_set_exclusive_handler(MEMMANAGE_EXCEPTION, vm_fault_entry);

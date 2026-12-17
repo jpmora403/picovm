@@ -190,6 +190,26 @@ through the 2 KB SRAM bounce buffer with a fault on the VM side, plus paging
 of the 2 MB buffers through 256 KB of frames. To SRAM buffers FatFs reaches
 about 550–600 KB/s (`fs_test`).
 
+## mmap (mmap_test)
+
+Reading a 1.5 MB file through a read-only mapping, every word once: 3.3 s
+(385 pages read from the file, about 470 KB/s including a fault per word).
+That's close to FatFs's own `f_read` speed into SRAM, because the pages come
+straight from the card into the frames.
+
+Fault-path cost, `vector_test` emulation per fault (fill / verify):
+
+| Build | µs |
+|---|---|
+| Before FP loads/stores and IT blocks (`7604bcb`) | 3.06 / 3.25 |
+| With them (`86ae29e`) | 3.31 / 3.49 |
+| With mmap | 3.40 / 3.55 |
+
+The FP support costs about 0.25 µs per fault for every access: the entry
+stub reads the faulting instruction to spot FP ones, and the IT state is
+checked. mmap adds about 0.07 µs, the check for a mapped file when a page
+isn't in RAM and the read-only check on stores.
+
 ## What would help next
 
 Using the 4 KB numbers:
