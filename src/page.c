@@ -68,6 +68,33 @@ void page_write(uint32_t vp, const uint8_t *frame) {
     written[vp / 8] |= 1u << (vp % 8);
 }
 
+void page_discard(uint32_t first, uint32_t count) {
+    uint32_t end = first + count;
+
+    // Resident pages: look through the frames (there are few) rather than
+    // the pages (a freed block can span hundreds of thousands)
+    for (uint16_t f = 0; f < NFRAMES; f++) {
+        fte_t *fte = &frameTable[f];
+        if (fte->valid && !fte->pinned && fte->vpage >= first && fte->vpage < end) {
+            page_unmap(f);
+            *fte = (fte_t){0};             // free, contents dropped
+            vm_stats.discards++;
+        }
+    }
+
+    // written[] bits, a whole byte at a time where possible
+    uint32_t vp = first;
+    while (vp < end && (vp & 7))
+        written[vp / 8] &= ~(1u << (vp % 8)), vp++;
+    if (end - vp >= 8) {
+        uint32_t bytes = (end - vp) / 8;
+        memset(&written[vp / 8], 0, bytes);
+        vp += bytes * 8;
+    }
+    while (vp < end)
+        written[vp / 8] &= ~(1u << (vp % 8)), vp++;
+}
+
 uint16_t find_swap(void) {
     // Clock algorithm for eviction, approximation of LRU
 

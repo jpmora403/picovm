@@ -60,6 +60,10 @@ add_executable(vector_test examples/vector_test.cpp)
 target_link_libraries(vector_test picovm pico_stdlib hardware_watchdog hardware_exception)
 picovm_firmware(vector_test)
 
+add_executable(gb_test examples/gb_test.cpp)
+target_link_libraries(gb_test picovm pico_stdlib hardware_watchdog hardware_exception)
+picovm_firmware(gb_test)
+
 add_executable(sd_test examples/sd_test.c)
 target_link_libraries(sd_test sd pico_stdlib)
 picovm_firmware(sd_test)

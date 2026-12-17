@@ -83,6 +83,13 @@ void page_write(uint32_t vp, const uint8_t *frame);
 // inverted page table. Returns the freed frame's number.
 uint16_t find_swap(void);
 
+// Forget the contents of virtual pages [first, first + count), whose memory
+// was freed: drop the ones in RAM without writing them back, and clear their
+// written[] bits so their next use starts as zeros instead of an SD read.
+// Called by vm_free with interrupts disabled (which also keeps the fault
+// handler out); touches only SRAM.
+void page_discard(uint32_t first, uint32_t count);
+
 // Counters, updated by the fault path (defined in vm.c)
 extern vm_stats_t vm_stats;
 

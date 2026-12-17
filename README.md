@@ -1,9 +1,9 @@
 # picovm
 
 Demand-paged virtual memory for the Raspberry Pi Pico 2 (RP2350, Cortex-M33),
-backed by an SD card over SPI. Programs get a 16 MB address range at
-`0x60000000`, far more than the chip's 520 KB of SRAM, and use it through
-ordinary pointers, `malloc`, or C++ `new` and STL containers.
+backed by an SD card over SPI. Programs get an address range at `0x60000000`
+(16 MB by default, up to 1 GB), far more than the chip's 520 KB of SRAM, and
+use it through ordinary pointers, `malloc`, or C++ `new` and STL containers.
 
 The M33 has an MPU, not an MMU, so pages can't be mapped. The virtual range is
 left uncovered by the MPU instead: every access to it raises a MemManage
@@ -70,21 +70,33 @@ mapping `malloc`/`calloc`/`realloc`/`free` to the `vm_` versions. The SDK's
 files keep using the fast SRAM heap. A struct member named `malloc` or `free`
 in a redirected file causes a compile error; leave that file out.
 
-The allocator keeps all of its bookkeeping in SRAM (two bitmaps over 64-byte
-chunks, 64 KB for 16 MB), so `vm_malloc`/`vm_free` themselves never fault.
-`-DVM_HEAP_CHUNK=128` halves the bitmaps but rounds allocations up further.
+The allocator keeps all of its bookkeeping in SRAM, so `vm_malloc`/`vm_free`
+themselves never fault. The virtual range is split in two:
+
+- **Small region:** allocations up to 1 KB, in 64-byte chunks. Half of
+  `V_MEM` up to 16 MB, 8 MB above that.
+- **Large region:** everything bigger, in 4 KB chunks, page-aligned.
+
+If one region is full, an allocation tries the other. Each region tracks its
+chunks with two bitmaps (2 bits per chunk): about 33 KB at 16 MB, about 95 KB
+at 1 GB. The split is tunable with `-DVM_HEAP_CHUNK`, `-DVM_HEAP_LARGE_CHUNK`,
+`-DVM_HEAP_SMALL_MAX` and `-DVM_HEAP_SMALL_REGION` (see `src/vm_heap.c`).
+
+`vm_free` drops the pages that lay entirely inside the freed block: they're
+never written back to the card, and their next use starts as zeros instead of
+an SD read. Pages the block only partly covered are kept.
 
 ### Counters
 
 ```c
 vm_stats_t st;
 vm_stats_get(&st);   // faults, page_reads, zero_fills, evictions, writebacks,
-                     // handler_us, sd_read_us, sd_write_us
+                     // discards, handler_us, sd_read_us, sd_write_us
 vm_stats_reset();
 ```
 
-`vm_init` resets them. `examples/vector_test.cpp` shows how to print a
-breakdown.
+`vm_init` resets them. `print_stats()` in `examples/test_util.h` shows how to
+print a breakdown.
 
 ### Limits
 
@@ -121,13 +133,17 @@ passes them to CMake on every build.
 | Variable | Default | Meaning |
 |---|---|---|
 | `PAGE_SIZE` | 4096 | Page size in bytes, a multiple of 512 |
-| `V_MEM` | 16777216 (16 MB) | Size of the virtual range, a multiple of `PAGE_SIZE`; the card must be at least this big |
+| `V_MEM` | 16777216 (16 MB) | Size of the virtual range, a multiple of `PAGE_SIZE`, at most 1073741824 (1 GB); the card must be at least this big |
 | `P_MEM` | 262144 (256 KB) | SRAM for page frames (`P_MEM / PAGE_SIZE` frames, at least 2) |
 
-SRAM used by the library at the defaults: 256 KB of frames, a 64 KB heap
-bitmap, and a 256-byte inverted page table (its size depends on the number of
-frames, not on `V_MEM`). `docs/performance.md` explains how these were
-chosen.
+SRAM used by the library at the defaults: 256 KB of frames, 33 KB of heap
+bitmaps, and a 256-byte inverted page table (its size depends on the number of
+frames, not on `V_MEM`). At `V_MEM=1073741824` (1 GB): the same frames, 95 KB of
+heap bitmaps and 32 KB for the `written` bits, about 383 KB in total.
+`docs/performance.md` explains how these were chosen.
+
+The 1 GB limit is the free address window the MPU leaves for the VM
+(`0x60000000–0x9FFFFFFF`).
 
 ## Building and running
 
@@ -146,6 +162,10 @@ Firmware images:
   1 MB, about twice the SRAM, verifies every element, and prints timings and
   counters for each phase. If it crashes, it saves a report and reboots; the
   next start prints the report instead of running the test.
+- `gb_test` (`examples/gb_test.cpp`): exercises a 1 GB range without filling it.
+  It allocates the whole range, writes and checks one word per megabyte and the
+  last word, makes and frees 6000 small objects, and allocates the largest
+  single block. About 45 s. Build with `make flash FW=gb_test V_MEM=1073741824`.
 - `sd_test` (`examples/sd_test.c`): SD card smoke test, without the VM.
 - `picovm_fw` (`main.c`): minimal scratch program (the default `FW`).
 
@@ -158,13 +178,13 @@ plugging it in, then flash again.
 ```
 include/vm.h                  public API
 include/vm_malloc_redirect.h  force-included by picovm_redirect_malloc()
-include/page.h                internal: page/frame tables
+include/page.h                internal: frame table, inverted page table
 src/vm.c                      fault handler, instruction decoder, emulation, MPU setup, vm_init
-src/page.c                    page/frame tables, SD page I/O, eviction (clock)
+src/page.c                    frame table, inverted page table, SD page I/O, eviction (clock), discard
 src/vm_heap.c                 VM heap allocator
 src/vm_new.cpp                C++ operator new/delete
 src/arch/armv8m/fault_entry.S MemManage entry stub
 drivers/                      SD card and SPI drivers
-examples/                     test firmware
+examples/                     test firmware (test_util.h: shared start-up, crash report, counters)
 docs/performance.md           measurements and tuning
 ```

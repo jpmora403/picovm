@@ -21,6 +21,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "vm.h"
+#include "page.h"   // page_discard, PAGE_SIZE
 #include "hardware/sync.h"
 
 static bool heap_ready;   // set by vm_heap_init(); until then, use the SRAM heap
@@ -35,10 +36,19 @@ static inline uint32_t heap_lock(void)        { return save_and_disable_interrup
 static inline void     heap_unlock(uint32_t s) { restore_interrupts(s); }
 
 // ---------------------------------------------------------------------------
-// Allocator core: chunk bitmaps
+// Allocator core: two regions, each a pair of chunk bitmaps
 //
-// The region is divided into VM_HEAP_CHUNK-byte chunks. Two bitmaps in SRAM
-// describe them:
+// The virtual range is split in two, so the bookkeeping stays small even for
+// a large V_MEM:
+//
+//   small region  [0, SMALL_REGION)        VM_HEAP_CHUNK-byte chunks (64)
+//                 allocations up to VM_HEAP_SMALL_MAX bytes (1 KB)
+//   large region  [SMALL_REGION, VM_SIZE)  VM_HEAP_LARGE_CHUNK-byte chunks (4 KB)
+//                 everything bigger
+//
+// If its preferred region is full, an allocation tries the other one.
+//
+// Within a region, two bitmaps in SRAM describe the chunks:
 //   used[]   bit set = chunk belongs to an allocated block
 //   start[]  bit set = chunk is the first chunk of an allocated block
 // A block is its start chunk plus the used chunks after it, up to the next
@@ -46,38 +56,72 @@ static inline void     heap_unlock(uint32_t s) { restore_interrupts(s); }
 // automatically. Allocation is next-fit: search from where the last block
 // ended, then wrap around once.
 //
-// SRAM cost: 2 bits per chunk. 16 MB in 64-byte chunks = 2 x 32 KB. A larger
-// chunk (e.g. -DVM_HEAP_CHUNK=128) halves that, but rounds every allocation
-// up further.
+// SRAM cost: 2 bits per chunk.
+//   V_MEM 16 MB: small 8 MB (32 KB) + large 8 MB (512 B)   = ~33 KB
+//   V_MEM 1 GB:  small 8 MB (32 KB) + large 1016 MB (62 KB) = ~94 KB
 // ---------------------------------------------------------------------------
 
-#ifndef VM_HEAP_CHUNK
+#ifndef VM_HEAP_CHUNK               // small-region chunk
 #define VM_HEAP_CHUNK 64u
 #endif
+#ifndef VM_HEAP_LARGE_CHUNK         // large-region chunk
+#define VM_HEAP_LARGE_CHUNK 4096u
+#endif
+#ifndef VM_HEAP_SMALL_MAX           // largest allocation sent to the small region
+#define VM_HEAP_SMALL_MAX 1024u
+#endif
+#ifndef VM_HEAP_SMALL_REGION        // size of the small region
+#if V_MEM <= (16u << 20)
+#define VM_HEAP_SMALL_REGION (V_MEM / 2)
+#else
+#define VM_HEAP_SMALL_REGION (8u << 20)
+#endif
+#endif
+
 #if (VM_HEAP_CHUNK < 8) || (VM_HEAP_CHUNK & (VM_HEAP_CHUNK - 1))
 #error "VM_HEAP_CHUNK must be a power of two, at least 8 (malloc alignment)"
 #endif
+#if (VM_HEAP_LARGE_CHUNK < VM_HEAP_CHUNK) || (VM_HEAP_LARGE_CHUNK & (VM_HEAP_LARGE_CHUNK - 1))
+#error "VM_HEAP_LARGE_CHUNK must be a power of two, at least VM_HEAP_CHUNK"
+#endif
+#if (VM_HEAP_SMALL_REGION % VM_HEAP_LARGE_CHUNK) || VM_HEAP_SMALL_REGION >= V_MEM
+#error "VM_HEAP_SMALL_REGION must be a multiple of VM_HEAP_LARGE_CHUNK and less than V_MEM"
+#endif
 
-#define NCHUNKS (VM_SIZE / VM_HEAP_CHUNK)
-#define NWORDS  ((NCHUNKS + 31) / 32)
+#define SMALL_CHUNKS ((uint32_t)VM_HEAP_SMALL_REGION / VM_HEAP_CHUNK)
+#define LARGE_CHUNKS ((uint32_t)(V_MEM - VM_HEAP_SMALL_REGION) / VM_HEAP_LARGE_CHUNK)
+#define WORDS(n)     (((n) + 31) / 32)
 
-static uint32_t used[NWORDS];
-static uint32_t start[NWORDS];
-static uint32_t rover;   // chunk where the next search begins
+typedef struct {
+    uint32_t  offset;    // start of the region, from VM_BASE
+    uint32_t  chunk;     // chunk size in bytes
+    uint32_t  nchunks;
+    uint32_t *used;
+    uint32_t *start;
+    uint32_t  rover;     // chunk where the next search begins
+} heap_region_t;
+
+static uint32_t small_used[WORDS(SMALL_CHUNKS)], small_start[WORDS(SMALL_CHUNKS)];
+static uint32_t large_used[WORDS(LARGE_CHUNKS)], large_start[WORDS(LARGE_CHUNKS)];
+
+static heap_region_t small_region = {
+    0, VM_HEAP_CHUNK, SMALL_CHUNKS, small_used, small_start, 0 };
+static heap_region_t large_region = {
+    VM_HEAP_SMALL_REGION, VM_HEAP_LARGE_CHUNK, LARGE_CHUNKS, large_used, large_start, 0 };
 
 static inline bool bit(const uint32_t *map, uint32_t i) { return map[i >> 5] & (1u << (i & 31)); }
 static inline void bit_set(uint32_t *map, uint32_t i)   { map[i >> 5] |= 1u << (i & 31); }
 static inline void bit_clr(uint32_t *map, uint32_t i)   { map[i >> 5] &= ~(1u << (i & 31)); }
 
-// Set or clear bits [i, i + n) of used[], a whole word at a time where possible
-static void used_range(uint32_t i, uint32_t n, bool value) {
+// Set or clear bits [i, i + n) of r->used, a whole word at a time where possible
+static void used_range(heap_region_t *r, uint32_t i, uint32_t n, bool value) {
     uint32_t end = i + n;
     while (i < end) {
         if ((i & 31) == 0 && end - i >= 32) {
-            used[i >> 5] = value ? 0xFFFFFFFFu : 0;
+            r->used[i >> 5] = value ? 0xFFFFFFFFu : 0;
             i += 32;
         } else {
-            if (value) bit_set(used, i); else bit_clr(used, i);
+            if (value) bit_set(r->used, i); else bit_clr(r->used, i);
             i++;
         }
     }
@@ -85,12 +129,12 @@ static void used_range(uint32_t i, uint32_t n, bool value) {
 
 // First run of n free chunks starting in [from, to), or -1. Skips whole
 // words that are all used or all free.
-static int32_t find_free_run(uint32_t n, uint32_t from, uint32_t to) {
+static int32_t find_free_run(const heap_region_t *r, uint32_t n, uint32_t from, uint32_t to) {
     uint32_t run = 0, run_start = from;
     uint32_t i = from;
     while (i < to) {
         if ((i & 31) == 0 && to - i >= 32) {
-            uint32_t w = used[i >> 5];
+            uint32_t w = r->used[i >> 5];
             if (w == 0xFFFFFFFFu) {            // all used
                 run = 0;
                 i += 32;
@@ -104,7 +148,7 @@ static int32_t find_free_run(uint32_t n, uint32_t from, uint32_t to) {
                 continue;
             }
         }
-        if (bit(used, i)) {
+        if (bit(r->used, i)) {
             run = 0;
         } else {
             if (run == 0) run_start = i;
@@ -115,27 +159,52 @@ static int32_t find_free_run(uint32_t n, uint32_t from, uint32_t to) {
     return -1;
 }
 
-// Chunk index of p, which must be the start of an allocated block. Anything
-// else (a pointer into the middle of a block, a double free) is a bug in the
-// caller: panic rather than corrupt the heap.
-static uint32_t block_index(const void *p) {
+// Allocate size bytes from r (caller holds the lock). NULL if it doesn't fit.
+static void *region_alloc(heap_region_t *r, size_t size) {
+    if (size > (size_t)r->nchunks * r->chunk)
+        return NULL;
+    uint32_t n = (uint32_t)((size + r->chunk - 1) / r->chunk);
+
+    int32_t found = find_free_run(r, n, r->rover, r->nchunks);
+    if (found < 0)
+        found = find_free_run(r, n, 0, r->nchunks);   // wrap around
+    if (found < 0)
+        return NULL;
+
+    uint32_t i = (uint32_t)found;
+    used_range(r, i, n, true);
+    bit_set(r->start, i);
+    r->rover = (i + n < r->nchunks) ? i + n : 0;
+    return (void *)(uintptr_t)(VM_BASE + r->offset + i * r->chunk);
+}
+
+// Region holding p (which must be inside the virtual range)
+static inline heap_region_t *region_of(const void *p) {
     uint32_t off = (uint32_t)((uintptr_t)p - VM_BASE);
-    uint32_t i = off / VM_HEAP_CHUNK;
-    if (off % VM_HEAP_CHUNK || !bit(start, i) || !bit(used, i))
+    return off < VM_HEAP_SMALL_REGION ? &small_region : &large_region;
+}
+
+// Chunk index of p within r, which must be the start of an allocated block.
+// Anything else (a pointer into the middle of a block, a double free) is a
+// bug in the caller: panic rather than corrupt the heap.
+static uint32_t block_index(const heap_region_t *r, const void *p) {
+    uint32_t off = (uint32_t)((uintptr_t)p - VM_BASE) - r->offset;
+    uint32_t i = off / r->chunk;
+    if (off % r->chunk || !bit(r->start, i) || !bit(r->used, i))
         panic_handler();
     return i;
 }
 
 // Length in chunks of the block starting at chunk i
-static uint32_t block_chunks(uint32_t i) {
+static uint32_t block_chunks(const heap_region_t *r, uint32_t i) {
     uint32_t j = i + 1;
-    while (j < NCHUNKS) {
-        if ((j & 31) == 0 && NCHUNKS - j >= 32
-            && used[j >> 5] == 0xFFFFFFFFu && start[j >> 5] == 0) {
+    while (j < r->nchunks) {
+        if ((j & 31) == 0 && r->nchunks - j >= 32
+            && r->used[j >> 5] == 0xFFFFFFFFu && r->start[j >> 5] == 0) {
             j += 32;                           // whole word inside this block
             continue;
         }
-        if (!bit(used, j) || bit(start, j))
+        if (!bit(r->used, j) || bit(r->start, j))
             break;
         j++;
     }
@@ -144,9 +213,12 @@ static uint32_t block_chunks(uint32_t i) {
 
 void vm_heap_init(void) {
     uint32_t s = heap_lock();
-    memset(used, 0, sizeof used);      // SRAM only: fine under the lock
-    memset(start, 0, sizeof start);
-    rover = 0;
+    memset(small_used, 0, sizeof small_used);   // SRAM only: fine under the lock
+    memset(small_start, 0, sizeof small_start);
+    memset(large_used, 0, sizeof large_used);
+    memset(large_start, 0, sizeof large_start);
+    small_region.rover = 0;
+    large_region.rover = 0;
     heap_ready = true;
     heap_unlock(s);
 }
@@ -157,29 +229,20 @@ void *vm_malloc(size_t size) {
     if (size == 0 || size > VM_SIZE)
         return NULL;                   // C allows NULL for size 0
 
-    uint32_t n = (uint32_t)((size + VM_HEAP_CHUNK - 1) / VM_HEAP_CHUNK);
-
+    bool small = size <= VM_HEAP_SMALL_MAX;
     uint32_t s = heap_lock();
-    int32_t found = find_free_run(n, rover, NCHUNKS);
-    if (found < 0)
-        found = find_free_run(n, 0, NCHUNKS);   // wrap around
-    if (found >= 0) {
-        uint32_t i = (uint32_t)found;
-        used_range(i, n, true);
-        bit_set(start, i);
-        rover = (i + n < NCHUNKS) ? i + n : 0;
-    }
+    void *p = region_alloc(small ? &small_region : &large_region, size);
+    if (p == NULL)                     // preferred region full: try the other
+        p = region_alloc(small ? &large_region : &small_region, size);
     heap_unlock(s);
-
-    if (found < 0)
-        return NULL;
-    return (void *)(uintptr_t)(VM_BASE + (uint32_t)found * VM_HEAP_CHUNK);
+    return p;
 }
 
 // Usable size of a block returned by vm_malloc (needed by vm_realloc)
 static size_t vm_block_size(const void *p) {
+    heap_region_t *r = region_of(p);
     uint32_t s = heap_lock();
-    size_t n = (size_t)block_chunks(block_index(p)) * VM_HEAP_CHUNK;
+    size_t n = (size_t)block_chunks(r, block_index(r, p)) * r->chunk;
     heap_unlock(s);
     return n;
 }
@@ -192,10 +255,21 @@ void vm_free(void *p) {
         return;
     }
 
+    heap_region_t *r = region_of(p);
     uint32_t s = heap_lock();
-    uint32_t i = block_index(p);
-    used_range(i, block_chunks(i), false);
-    bit_clr(start, i);
+    uint32_t i = block_index(r, p);
+    uint32_t n = block_chunks(r, i);
+    used_range(r, i, n, false);
+    bit_clr(r->start, i);
+
+    // Drop the pages that lay entirely inside the block, so they're neither
+    // written back nor read again. Pages it only partly covered may hold
+    // other blocks' data, so they stay.
+    uint32_t off   = r->offset + i * r->chunk;          // block start, from VM_BASE
+    uint32_t first = (off + PAGE_SIZE - 1) / PAGE_SIZE; // first whole page
+    uint32_t end   = (off + n * r->chunk) / PAGE_SIZE;  // past the last whole page
+    if (end > first)
+        page_discard(first, end - first);
     heap_unlock(s);
 }
 

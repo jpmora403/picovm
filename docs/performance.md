@@ -26,6 +26,8 @@ Every run passed verification.
 | 4 | 4 KB | 256 KB (64) | 7.4 s | 2.4 s |
 | 5 | 8 KB | 256 KB (32) | 5.8 s | 2.2 s |
 | 6 | 4 KB | 256 KB (64) | 7.8 s | 2.5 s |
+| 7 | 4 KB | 256 KB (64) | 7.2 s | 2.6 s |
+| 8 | 4 KB | 256 KB (64) | 7.2 s | 2.4 s |
 
 Runs 3 to 6 had the counters (`vm_stats_t`); runs 2 and 3 used the same
 settings, which shows the run-to-run variation. Run 6 is run 4's settings
@@ -110,6 +112,58 @@ The identical counters show the paging decisions didn't change. The extra
 of them, 4 of which come from `vm_load`/`vm_store` looking up the page once per
 byte. Item 1 below removes most of them.
 
+## Two-region heap (run 7)
+
+The heap was split into a small-object region (64-byte chunks) and a
+page-granular large region (4 KB chunks), so its bitmaps take 33 KB at 16 MB
+instead of 64 KB, and 95 KB at 1 GB instead of 4 MB. Emulation per fault was
+identical to run 6. The fill/verify differences are within SD noise: the time
+per write-back varied from 7.7 to 8.8 ms between the runs. The vector's buffers
+are now page-aligned, so the 1 MB buffer spans 256 pages instead of 257.
+
+## Dropping freed pages (run 8)
+
+`vm_free` now drops the pages that lay entirely inside the freed block: no
+write-back, and their `written` bits are cleared so the next use starts as
+zeros. On this test the fill's write-backs went from 451 to 388 (127 pages
+dropped), with no measurable change in time. Most freed pages are clean here,
+because the vector reads its old buffer while copying it. The 1 GB test below
+benefits much more.
+
+## 1 GB of virtual memory
+
+`examples/gb_test.cpp` with `V_MEM=1073741824` (2026-12-17). Filling 1 GB would
+mean about 262,000 write-backs, over an hour, so the test uses the whole range
+sparsely:
+
+1. **Large blocks:** allocate the whole range (65 blocks, 1024 MB,
+   `0x60000000–0x9FFFFFFF`), write one word in every megabyte and the last word
+   of each block, then check them all, including the last word of the range.
+2. **Small objects:** 6,000 objects of 16–512 bytes. Free half, reallocate them,
+   check both halves.
+3. **Largest block:** a `VM_SIZE` block must fail. The largest that fits is
+   1016 MB (the whole large region); write and check one word per megabyte.
+
+| Phase | Before dropping freed pages | After |
+|---|---|---|
+| 1. Large blocks | 16.5 s | 16.3 s |
+| 2. Small objects | 12.4 s | 12.3 s |
+| 3. Largest block | 22.2 s (2,034 page reads, 0 zero fills) | **15.3 s** (1,017 page reads, 1,017 zero fills) |
+| Total | 51 s | **43 s** |
+
+Both runs passed. Before the change, phase 3's pages were read back from the
+card with phase 1's leftover contents before being overwritten; now they start
+as zeros.
+
+Each touched page costs about one write-back and one read, because the test
+touches far more pages (1,089) than there are frames (64). Reads spread over
+the 1 GB range took 5.6–6.8 ms per 4 KB page, against 3.7–4.0 ms within 16 MB:
+the card is slower at reads scattered over a large area.
+
+SRAM at 1 GB: the library uses about 383 KB (256 KB of frames, 95 KB of heap
+bitmaps, 32 KB of `written` bits, the 256-byte page table). With the test's own
+36 KB of arrays, the firmware's static RAM is 434 KB out of 512 KB.
+
 ## What would help next
 
 Using the 4 KB numbers:
@@ -120,10 +174,6 @@ Using the 4 KB numbers:
    - run the handler and the SD driver from SRAM instead of flash, which
      avoids XIP cache misses.
 2. **25 MHz SPI:** reads are now mostly transfer time.
-3. **Don't write back freed pages:** pages of freed blocks that are still dirty
-   get written to the card for nothing. This test frees mostly clean pages (old
-   buffers are read during the copy), so the gain here is small; it matters
-   more for programs that free memory without reading it.
 
 ## Reproducing
 
